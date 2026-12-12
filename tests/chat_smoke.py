@@ -9,12 +9,12 @@ import tempfile
 from smoke import Harness, MODEL
 
 
-def write_patch(workspace):
+def write_patch(workspace, model=MODEL):
     patch = workspace / "chat-fixture.yml"
     fixture = Path(__file__).with_name("fixture.mjs").resolve()
     patch.write_text(
         f"- id: local-knowledge\n  config:\n    workspace: '{workspace.as_posix()}'\n"
-        f"    model: '{MODEL.as_posix()}'\n    python: '{Path(sys.executable).as_posix()}'\n"
+        f"    model: '{model.as_posix()}'\n    python: '{Path(sys.executable).as_posix()}'\n"
         "- id: agent-default-model\n  config:\n    provider: kb-local-test\n    model: kb-test-model\n"
         "- id: session-title-llm\n  disabled: true\n"
         f"- insert:\n    - id: kb-local-test\n      name: '{fixture.as_posix()}'\n",

@@ -1,6 +1,6 @@
 {
   "name": "dsh-knowledge-plugin",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "DSH 本地知识库，支持文档导入、关键词与向量混合检索、WeMM 搜图和对话引用。",
   "keywords": ["dsh", "dsh-plugin", "deepseek-harness", "knowledge-base", "rag", "wemm"],
   "repository": { "type": "git", "url": "git+https://github.com/DonaldTSJ/dsh-knowledge-plugin.git" },
@@ -20,7 +20,7 @@
     "worker.py", "library_store.py", "kb_adapters.py", "kb_privacy.py", "kb_providers.py",
     "chat_reader.py", "chat_retrieval.py", "local_indexes.py", "search.py", "gguf_runtime.py",
     "runtime_hashes.py", "picture_index.py", "picture_ocr.py", "picture_text.py",
-    "setup_kb.py", "requirements.txt"
+    "model_installer.js", "setup_kb.py", "requirements.txt"
   ],
   "engines": {
     "node": ">=24.9.0",

@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mountChat, toolEvidence } from './chat.js'
+import { createModelInstaller } from './model_installer.js'
 import Schema from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
@@ -43,11 +44,11 @@ class RequestError extends Error {
   }
 }
 
-function workerPython(config) {
+function workerPython(config, forSetup = false) {
   if (config.python) return config.python
   const windows = process.platform === 'win32'
   const venv = join(config.workspace, '.venv', windows ? 'Scripts/python.exe' : 'bin/python')
-  if (existsSync(venv)) return venv
+  if (!forSetup && existsSync(venv)) return venv
   const runtimes = [join(config.home, 'dsh-runtimes/dsh-primary-runtime')]
   if (process.resourcesPath) runtimes.push(join(process.resourcesPath, 'runtime/primary-runtime'))
   for (const root of runtimes) {
@@ -245,7 +246,7 @@ async function knowledgeCredentials(ctx) {
   return Object.fromEntries(pairs.filter(([key, value]) => MANAGED_REFERENCE.test(key) && typeof value === 'string'))
 }
 
-function mountRoutes(ctx, config, run, chat) {
+function mountRoutes(ctx, config, run, chat, installer) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: API,
@@ -311,6 +312,12 @@ function mountRoutes(ctx, config, run, chat) {
         }
         if (url.pathname === `${API}/rpc`) {
           const request = await readJson(req)
+          if (['model_inventory', 'model_install', 'model_cancel'].includes(request.action)) {
+            if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+              throw new RequestError(415, '模型管理仅接受 JSON 请求')
+            }
+            return sendJson(res, 200, await installer.rpc(request))
+          }
           if (['chat_scope', 'chat_select', 'chat_evidence'].includes(request.action)) {
             return sendJson(res, 200, await chat.rpc(request))
           }
@@ -503,6 +510,8 @@ export async function apply(ctx, options = {}) {
     ['chat_scope', 'chat_read', 'picture_preview', 'picture_recall', 'model_status', 'model_prepare'].includes(request.action) ? {} : await knowledgeCredentials(ctx))
 
   const chat = mountChat(ctx, run)
-  ctx.inject(['webServer', 'connection'], scope => mountRoutes(scope, config, run, chat))
+  const installer = createModelInstaller(config, workerPython(config, true))
+  ctx.effect(() => () => installer.dispose())
+  ctx.inject(['webServer', 'connection'], scope => mountRoutes(scope, config, run, chat, installer))
   mountTools(ctx, run, chat.toolScope)
 }

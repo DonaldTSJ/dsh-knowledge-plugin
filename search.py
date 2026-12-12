@@ -46,7 +46,7 @@ class LocalModel:
 
     def require_onnx(self):
         if not self.onnx_available():
-            raise ValueError('未找到完整的 Qwen 0.6B 模型或 Python 依赖。请按安装说明运行 setup_kb.py，或使用关键词检索。')
+            raise ValueError('缺少 Qwen 0.6B 模型或依赖。请在「设置 → 嵌入模型 → 模型下载与管理」中安装。')
 
     def runtime(self, kind, texts=()):
         # GGUF tokenizers differ. Reserve space for prompts and long UTF-8 inputs.
@@ -68,12 +68,12 @@ class LocalModel:
     def gguf_identity(self, connection, kind):
         paths = [self.path.parent / name for name in GGUF_PATHS[kind]]
         if not all(p.is_file() for p in paths):
-            raise ValueError(f'缺少模型组件，请按安装说明运行 setup_kb.py --models {kind}。')
+            raise ValueError('缺少模型组件，请在「设置 → 嵌入模型 → 模型下载与管理」中安装。')
         if find_spec('numpy') is None or (kind == 'wemm' and find_spec('PIL') is None):
-            raise ValueError('缺少 GGUF 所需的 Python 依赖。请运行 setup_kb.py --models none。')
+            raise ValueError('缺少 GGUF 所需的 Python 依赖，请在「模型下载与管理」中检查安装环境。')
         base = self.path.parent / 'runtime/llama-b13171'
         if not any((base / mode / 'llama-server.exe').is_file() for mode in ('vulkan', 'cpu')):
-            raise ValueError('未找到本地 llama.cpp b13171 运行时。')
+            raise ValueError('缺少 llama.cpp 运行时，请在「模型下载与管理」中安装。')
         signature = json.dumps([(str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns) for p in paths])
         key = 'gguf:' + kind + ':last-l2-v1:' + signature
         cached = connection.execute('SELECT value FROM metadata WHERE key=?', (key,)).fetchone()

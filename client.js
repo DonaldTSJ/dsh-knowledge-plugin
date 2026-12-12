@@ -237,6 +237,171 @@ window.__ModuleLoader__.load({
       return dimensions ? { ...values, dimensions: Number(dimensions) } : values
     }
 
+    const modelDescriptions = {
+      local: '轻量文本检索 · CPU',
+      qwen4: '高精度文本检索 · Windows x64',
+      wemm: '文本检索、文字搜图和以图搜图 · Windows x64',
+    }
+    const modelSize = bytes => bytes >= 1e9 ? (bytes / 1e9).toFixed(2) + ' GB' : Math.ceil(bytes / 1e6) + ' MB'
+    const jobActive = job => job?.state === 'running' || job?.state === 'cancelling'
+    const failedCheck = (job, kind) => job?.kind === kind && job.check && job.state === 'failed'
+
+    function useModelInventory() {
+      const [models, setModels] = useState(null)
+      const [job, setJob] = useState(null)
+      const [error, setError] = useState('')
+      const [pending, setPending] = useState(false)
+      const [epoch, setEpoch] = useState(0)
+      const refresh = () => setEpoch(n => n + 1)
+      const active = jobActive(job)
+
+      // Only the status request belongs to this page. Closing the manager or
+      // changing libraries must not stop an installation running on the host.
+      useEffect(() => {
+        if (pending) return
+        const ctrl = new AbortController()
+        let timer
+        async function poll() {
+          try {
+            const data = await rpc('model_inventory', {}, ctrl.signal)
+            if (ctrl.signal.aborted) return
+            setModels(data.models)
+            setJob(data.job)
+            setError('')
+            if (jobActive(data.job)) timer = setTimeout(poll, 1200)
+          } catch (failure) {
+            if (ctrl.signal.aborted) return
+            setError(failure.message)
+            if (active) timer = setTimeout(poll, 4000)
+          }
+        }
+        void poll()
+        return () => { ctrl.abort(); clearTimeout(timer) }
+      }, [epoch, pending, active])
+
+      async function command(action, args) {
+        setPending(true)
+        try {
+          const value = await rpc(action, args)
+          setJob(value.job)
+        } finally {
+          setPending(false)
+          refresh()
+        }
+      }
+      return { models, job, active, error, pending, refresh, command }
+    }
+
+    function ModelProgress({ job }) {
+      const percent = Number.isFinite(job.percent) ? Math.min(100, Math.max(0, job.percent)) : undefined
+      return h('div', { className: 'kb-install-progress' },
+        h('div', { className: 'kb-split kb-meta' },
+          h('span', null, job.state === 'cancelling' ? '正在取消…' : job.message || '正在准备…'),
+          percent != null && h('strong', null, Math.floor(percent) + '%')),
+        h('progress', { value: percent, max: 100, 'aria-label': '模型准备进度' }))
+    }
+
+    function ModelManager({ inventory, target, onSelect }) {
+      const { models, job, active, pending, refresh, command } = inventory
+      const [open, setOpen] = useState(false)
+      const [confirm, setConfirm] = useState(null)
+      const [vulkan, setVulkan] = useState(false)
+      const [error, setError] = useState('')
+      const selected = models?.find(row => row.kind === target)
+      const status = selected ? failedCheck(job, target) ? '校验失败'
+        : !selected.supported ? '暂不支持' : selected.installed ? '已安装' : '待安装'
+        : models && '已安装 ' + models.filter(row => row.installed && !failedCheck(job, row.kind)).length + ' / ' + models.length
+
+      async function submit(action, args) {
+        setError('')
+        try {
+          await command(action, args)
+          setConfirm(null)
+        } catch (failure) {
+          setError(failure.message)
+        }
+      }
+      function close() {
+        setOpen(false)
+        setConfirm(null)
+        setError('')
+      }
+      function renderModel(model) {
+        const { kind, installed, supported, remaining, runtimeReady, depsReady, vulkanReady } = model
+        const name = localModels.get(kind)
+        const own = job?.kind === kind ? job : null
+        const running = jobActive(own)
+        const invalid = failedCheck(job, kind)
+        const needsVulkan = kind !== 'local' && !vulkanReady
+        const review = !active && confirm === kind
+        const locked = pending || active
+        const install = () => {
+          setConfirm(kind)
+          setVulkan(installed && needsVulkan)
+          setError('')
+        }
+        const start = check => submit('model_install', { kind, confirm: true, check,
+          vulkan: kind !== 'local' && (check ? vulkanReady : vulkan) })
+        const state = running ? '处理中' : invalid ? '校验失败' : !supported ? '暂不支持' : installed ? '已安装'
+          : remaining ? '待下载' : '待安装依赖'
+        return h('li', { key: kind, role: 'group', 'aria-label': name, className: 'kb-model-item' },
+          h('div', { className: 'kb-split' },
+            h('strong', null, name),
+            h('span', { className: 'kb-state', 'data-ready': supported && installed && !invalid }, state)),
+          h('p', { className: 'kb-meta' }, modelSize(model.size), ' · ', modelDescriptions[kind],
+            kind !== 'local' && vulkanReady && ' · Vulkan 已安装'),
+          model.reason && h('p', { className: 'kb-meta' }, model.reason),
+          running && h(Fragment, null,
+            h(ModelProgress, { job: own }),
+            h(Button, { disabled: pending || own.state === 'cancelling',
+              onClick: () => void submit('model_cancel', { id: own.id }) }, own.check ? '取消校验' : '取消下载')),
+          !running && own && h(Feedback, own.state === 'failed'
+            ? { error: own.message || '模型准备失败，请重试。' }
+            : { message: own.message || (own.state === 'done' ? '准备完成' : '已取消') }),
+          supported && !running && !review && h('div', { className: 'kb-row' },
+            installed && !invalid && h(Button, { kind: 'primary', disabled: target === kind || pending,
+              onClick: () => { onSelect(kind); close() } }, target === kind ? '已选中' : '选用'),
+            installed && h(Button, { disabled: locked, onClick: () => void start(true) }, invalid ? '重新校验' : '校验文件'),
+            (!installed || needsVulkan && !invalid) && h(Button, {
+              kind: installed ? 'text' : 'primary', disabled: locked, onClick: install,
+            }, installed ? '添加 Vulkan' : own?.state === 'failed' ? '重试' : remaining ? '下载模型' : '安装依赖')),
+          supported && review && h('div', { className: 'kb-model-review' },
+            h('p', { className: 'kb-meta' }, [
+              remaining > 0 ? '待下载权重约 ' + modelSize(remaining) : '复用已有权重',
+              !depsReady && '安装 Python 依赖',
+              kind !== 'local' && !runtimeReady && '安装 CPU 运行时',
+              installed && needsVulkan && '安装 Vulkan 加速组件',
+            ].filter(Boolean).join('，'), '。下载后校验权重和运行时的 SHA-256。'),
+            needsVulkan && !installed && h('label', { className: 'kb-row' },
+              h('input', { type: 'checkbox', checked: vulkan, disabled: pending,
+                onChange: event => setVulkan(event.target.checked) }), '同时安装 Vulkan 加速组件'),
+            h('div', { className: 'kb-row' },
+              h(Button, { kind: 'primary', disabled: pending, onClick: () => void start(false) },
+                pending ? '正在启动…' : '确认下载'),
+              h(Button, { disabled: pending, onClick: () => setConfirm(null) }, '返回'))))
+      }
+
+      return h(Fragment, null,
+        h('div', { className: 'kb-split' },
+          h(Button, { onClick: () => { refresh(); setOpen(true) } }, '模型下载与管理'),
+          h('span', { className: 'kb-meta' }, status || (inventory.error ? '检查失败' : '正在检查…'))),
+        !open && active && h(Fragment, null,
+          h('p', { className: 'kb-meta' }, localModels.get(job.kind)), h(ModelProgress, { job })),
+        !open && job?.state === 'failed' && h('p', { className: 'kb-error', role: 'alert' },
+          '上次任务失败，请在「模型下载与管理」中查看详情。'),
+        open && h(Modal, { title: '模型下载与管理', onClose: close },
+          h('div', { className: 'kb-stack' },
+            h('p', { className: 'kb-meta' },
+              '同一工作区的知识库共享模型。下载可在后台继续。选用模型后，点击「保存设置」才会为当前库建立索引并切换。'),
+            h('p', { className: 'kb-meta' },
+              '权重来自 Hugging Face。标注的大小仅含模型文件，首次安装可能还需从 PyPI 下载依赖、从 GitHub 下载运行时。'),
+            (error || inventory.error) && h('div', { className: 'kb-row' },
+              h(Feedback, { error: error || inventory.error }),
+              h(Button, { disabled: pending, onClick: () => { setError(''); refresh() } }, '刷新状态')),
+            models ? h('ul', { className: 'kb-model-list' }, models.map(renderModel))
+              : !inventory.error && h('p', { className: 'kb-meta', role: 'status' }, '正在检查模型…'))))
+    }
+
 
     function useIndexInfo(libraryId, kind) {
       const [info, setInfo] = useState(null)
@@ -378,7 +543,12 @@ window.__ModuleLoader__.load({
       const probeEpoch = useRef({})
 
       const target = settings.embedding.kind
-      const state = useIndexInfo(library.id, target)
+      const inventory = useModelInventory()
+      const candidate = inventory.models?.find(model => model.kind === target)
+      const invalid = failedCheck(inventory.job, target)
+      const missing = candidate && (invalid || !candidate.supported || !candidate.installed)
+      const checking = localModels.has(target) && !inventory.models && !inventory.error
+      const state = useIndexInfo(library.id, missing || checking ? null : target)
       const operation = useRef(null)
       const [building, setBuilding] = useState(false)
       useEffect(() => () => operation.current?.abort(), [])
@@ -434,7 +604,7 @@ window.__ModuleLoader__.load({
 
       async function save(event, prepareOnly = false) {
         event.preventDefault()
-        if (operation.current) return
+        if (operation.current || missing || checking) return
         setError('')
         setMessage('')
         const values = {
@@ -488,8 +658,16 @@ window.__ModuleLoader__.load({
           [['processor', '文档处理', processors], ['embedding', '嵌入模型', embeddingModels], ['rerank', '重排模型', rerankModels]]
             .map(([key, label, choices]) => h(ProviderFields, {
               key, type: key, label, choices, value: settings[key], libraryId: library.id,
-              onChange: value => change(key, value), onProbe: () => void probe(key), probe: probes[key],
-            }, key === 'embedding' && localModels.has(target) && h(Fragment, null,
+              onChange: value => change(key, value), probe: probes[key],
+              onProbe: key === 'embedding' && (missing || checking) ? null : () => void probe(key),
+            }, key === 'embedding' && h(ModelManager, {
+              inventory, target, onSelect: kind => change('embedding', { kind }),
+            }),
+            key === 'embedding' && missing && h('p', { className: 'kb-meta' },
+              invalid && candidate.installed ? '模型校验失败，请检查文件后在「模型下载与管理」中重新校验。'
+                : candidate.supported ? '请先在「模型下载与管理」中安装此模型，再保存设置。'
+                : candidate.reason || '此设备暂不支持该模型。'),
+            key === 'embedding' && localModels.has(target) && !missing && !checking && h(Fragment, null,
               h(IndexInfo, { state, kind: target }),
               h('p', { className: 'kb-meta' }, target === 'wemm'
                 ? '支持文本和以图搜图。文字搜图会检索 Office 内嵌图片、画板节点文字和附近图题。'
@@ -521,10 +699,11 @@ window.__ModuleLoader__.load({
           h('span', { className: 'kb-meta' }, '正在本机准备索引，请保留此页面。'),
           h(Button, { onClick: () => operation.current?.abort() }, '暂停准备')),
         h('div', { className: 'kb-row' },
-          h(Button, { kind: 'primary', type: 'submit', disabled: busy }, busy ? '保存中…' : '保存设置'),
+          h(Button, { kind: 'primary', type: 'submit', disabled: busy || !!missing || checking }, busy ? '保存中…' : '保存设置'),
           h(Button, {
             disabled: busy, onClick: () => {
-              setSettings({ ...defaultSettings(), embedding: { kind: defaultEmbedding } })
+              const model = inventory.models?.find(item => item.kind === 'local')
+              setSettings({ ...defaultSettings(), embedding: { kind: model ? model.installed ? 'local' : 'none' : defaultEmbedding } })
               setProbes({})
               setMessage('已恢复默认值，保存后生效。')
             },
@@ -1509,8 +1688,7 @@ window.__ModuleLoader__.load({
             h(Feedback, { error }),
             error && h(Button, { onClick: retry }, '重试'),
             active?.settings?.embedding?.kind === 'none' && h('p', { className: 'kb-meta' },
-              '当前使用关键词检索。', catalog.defaultEmbedding === 'none' && '如需本地向量检索，请按安装说明运行 setup_kb.py。',
-              '在「设置 → 嵌入模型」中选择模型并保存即可建立向量索引。'),
+              '当前使用关键词检索。可在「设置 → 嵌入模型 → 模型下载与管理」中下载并选用模型，保存设置后启用向量检索。'),
             active && h('nav', { className: 'kb-tabs', 'aria-label': '知识库页面' }, tabs.map(([id, label]) =>
               h(Button, { key: id, kind: 'quiet', 'aria-pressed': tab === id, onClick: () => setTab(id) }, label))),
             loading && !active && h('p', { className: 'kb-meta', role: 'status' }, '正在加载知识库…'),
@@ -1996,6 +2174,15 @@ dialog.dsh-kb-picker {
 .dsh-kb .kb-test-head .kb-field select, .dsh-kb .kb-provider select { width: 100%; }
 .dsh-kb .kb-index-info progress { display:block; width:100%; margin-top:.4rem; accent-color:var(--kb-accent); }
 .dsh-kb .kb-index-info strong[data-ready='true'] { color:var(--dsw-alias-label-success, #21855d); }
+.dsh-kb .kb-model-list { display:grid; min-width:0; list-style:none; padding:0; }
+.dsh-kb .kb-model-item, .dsh-kb .kb-model-review {
+  display:grid; gap:.55rem; min-width:0; font-size:.84rem; overflow-wrap:anywhere;
+}
+.dsh-kb .kb-model-item { padding:.95rem 0; border-top:1px solid var(--kb-border); }
+.dsh-kb .kb-model-item .kb-state[data-ready='true'] { color:var(--dsw-alias-label-success, #21855d); }
+.dsh-kb .kb-model-review { padding:.8rem; border-radius:var(--kb-radius); background:var(--kb-surface); }
+.dsh-kb .kb-install-progress { min-width:0; }
+.dsh-kb .kb-install-progress progress { display:block; width:100%; margin-top:.35rem; accent-color:var(--kb-accent); }
 .dsh-kb .kb-gallery { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); gap:1rem; padding:0; list-style:none; }
 .dsh-kb .kb-gallery li { display:grid; align-content:start; gap:.45rem; min-width:0; }
 .dsh-kb .kb-thumb { display:flex; justify-content:center; width:100%; height:10rem; padding:.3rem; overflow:hidden; cursor:zoom-in; }

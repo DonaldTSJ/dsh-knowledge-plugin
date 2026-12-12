@@ -32,7 +32,7 @@ class PortableTest(unittest.TestCase):
             self.assertEqual(other['settings']['embedding']['kind'], 'none')
             self.assertEqual(call('recall', libraryId=other['id'], query='青鸟园区')['results'], [])
             message = call('model_status', libraryId='default', kind='local', fail=True)
-            self.assertIn('setup_kb.py', message)
+            self.assertIn('模型下载与管理', message)
             self.assertEqual(call('catalog')['libraries'][0], catalog['libraries'][0])
             self.assertFalse((workspace / 'models').exists())
 

@@ -29,5 +29,8 @@ Thumbs.db
 !/tests/models_smoke.py
 !/tests/portable_smoke.py
 !/tests/portable_test.py
+!/tests/setup_kb_test.py
+!/tests/model_install_smoke.py
+!/tests/model_install_ui.py
 !/tests/chat_reader_test.py
 !/tests/picture_text_test.py

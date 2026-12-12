@@ -4,26 +4,37 @@
 
 ## 安装和首次使用
 
-1. 从 [GitHub Releases](https://github.com/DonaldTSJ/dsh-knowledge-plugin/releases/latest) 下载 **dsh-knowledge-plugin-0.5.0.tgz**。将这个文件交给另一台机器即可安装。私有仓库需先登录有权限的账号下载。GitHub 自动生成的 Source code ZIP 用于查看源码。
-2. 在 DSH 桌面版打开「插件 → 添加插件 → 安装第三方插件」，在「包名或地址」填写下载文件的**绝对路径**，例如 `D:\Downloads\dsh-knowledge-plugin-0.5.0.tgz`。确认安装并按提示重新加载。如果已安装同名插件，请先保留原有数据和自定义配置。
+1. 从 [GitHub Releases](https://github.com/DonaldTSJ/dsh-knowledge-plugin/releases/latest) 下载 **dsh-knowledge-plugin-0.6.0.tgz**。将这个文件交给另一台机器即可安装。私有仓库需先登录有权限的账号下载。GitHub 自动生成的 Source code ZIP 用于查看源码。
+2. 在 DSH 桌面版打开「插件 → 添加插件 → 安装第三方插件」，在「包名或地址」填写下载文件的**绝对路径**，例如 `D:\Downloads\dsh-knowledge-plugin-0.6.0.tgz`。确认安装并按提示重新加载。如果已安装同名插件，请先保留原有数据和自定义配置。
 3. 在左侧打开「本地知识库」，导入一个 Markdown 或 TXT 文件，或者新建笔记，写入“青鸟门禁在每周二进行测试”。到「召回测试」搜“青鸟门禁”。在新对话点「＋ → 知识库」选择对应库即可提问。
-4. 想用语义检索、PDF、XLSX、图片或 OCR 时，按下节准备相应依赖。**安装插件不会自动下载模型、执行 pip 或导入发布者的数据。**
+4. 需要语义检索或搜图时，打开「设置 → 嵌入模型 → 模型下载与管理」，可直接在插件内下载安装。**安装插件不会自动下载模型、执行 pip 或导入发布者的数据。**
 
 宿主声明兼容 `>=0.2.2-rc.5 <0.3.0`，需要 Node.js 24.9+（桌面版自带）和 Python 3.11+（SQLite 需支持 FTS5 trigram）。实测环境为 Windows x64、DSH 桌面版 0.2.2-rc.5 的 Web 配置。桌面版和 Web 界面提供侧栏、选库和引用卡。纯命令行配置需要相应的工具、Agent 和会话服务，无法展示侧栏。其他系统和版本尚未逐一验证。
 
 已有 DSH CLI 时，可以按 [DSH 官方组合包安装说明](https://deepseek-harness.github.io/deepseek-harness/develop/basic/publish) 安装到所用的 Web profile。以下示例假设终端位于下载目录。
 
 ```powershell
-dsh plugin --profile web add (Resolve-Path .\dsh-knowledge-plugin-0.5.0.tgz).Path
+dsh plugin --profile web add (Resolve-Path .\dsh-knowledge-plugin-0.6.0.tgz).Path
 ```
 
 在桌面版 0.2.2-rc.5 的干净 profile 中，pnpm 可能提示找不到 `@deepseek-ai/dsh-tools` 和 `@deepseek-ai/schemastery` 这两个 peer。该版本由 DSH 宿主提供它们。可用 `dsh --profile web --dump-config` 检查组合包是否激活，再以实际导入和召回验证。
 
-## 准备本地模型
+## 在知识库里下载模型
+
+1. 打开「本地知识库」，选中一个库。在「设置 → 嵌入模型」点击「模型下载与管理」。即使当前库只使用关键词检索，也可以打开此面板。
+2. 查看每个模型的用途、体积和本机安装状态。选择「下载模型」，核对所需权重和依赖，点击「确认下载」。只想搜索文字时可先选 Qwen3 0.6B。要搜画板或原图时选 WeMM。GGUF 模型可额外勾选 Vulkan 加速，默认使用 CPU。
+3. 首次安装会在工作区创建独立的 Python 环境、安装文档和推理依赖，按需下载权重和运行时并核对 SHA-256。下载时可以离开设置页，返回后可查看进度。请保持 DSH 运行。取消可能需等当前依赖安装或网络请求结束。已完成的文件可以复用，中断的单个文件下次从头下载。
+4. 完成后点击「选用」，再点「保存设置」。这时才会为当前库准备索引并切换模型，其他库保持不变。也可先点「准备索引」试用。已安装模型可以点「校验文件」离线复核。列表中的安装状态只检查文件大小、依赖与运行时是否存在。
+5. 依赖、模型和运行时从 PyPI、Hugging Face 和 GitHub 下载，其他用户无需访问本仓库即可使用已拿到的插件包。安装过程中不会发送知识库原文或查询。模型管理仅对已连接的 DSH 所有者开放，聊天工具不能触发下载。
+
+同一个工作区的库共享模型文件。每次进行一项安装任务。如果已配置外部 Python 或工作区有其他应用创建的虚拟环境，插件会复用其中现有的依赖，不会自动改写该环境。若提示缺少依赖，可配置独立工作区或将所需依赖安装到明确指定的解释器中。
+
 
 没有 0.6B 权重或依赖时，新库默认使用关键词检索（BM25），可直接处理笔记、UTF-8 文本、Markdown 和普通 DOCX 等。准备好 0.6B 之后，新建库默认启用混合检索。**已有库保持原来的选择**，在「设置 → 嵌入模型」选择目标模型并保存即可补建索引。只安装了 4B 或 WeMM 时也需手动选择。
 
-在装有 DSH 的机器上运行。Windows PowerShell 示例针对默认桌面配置，优先使用 DSH 已准备的 Python。若使用其他 profile，请将 `desktop` 换成其名称。也可在下载解压后的源码根目录直接执行 `python setup_kb.py`。
+### 可选的命令行安装与检查
+
+以下供批量部署、手动检查和仅安装文档依赖时使用。Windows PowerShell 示例针对默认桌面配置，优先使用 DSH 已准备的 Python。若使用其他 profile，请将 `desktop` 换成其名称。也可在下载解压后的源码根目录直接执行 `python setup_kb.py`。
 
 ```powershell
 $dshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME '.dsh' }
@@ -115,7 +126,7 @@ macOS 或 Linux 的默认 Web profile 可以用 `python3 "${DSH_HOME:-$HOME/.dsh
 
 ## 构建与验证
 
-使用 `python scripts/package_plugin.py` 生成 `dist/` 内的 .tgz 和 SHA-256 校验文件。脚本调用 npm pack，仅打包白名单内的运行文件、安装脚本和说明。校验下载文件时可用 `Get-FileHash .\dsh-knowledge-plugin-0.5.0.tgz -Algorithm SHA256`。
+使用 `python scripts/package_plugin.py` 生成 `dist/` 内的 .tgz 和 SHA-256 校验文件。脚本调用 npm pack，仅打包白名单内的运行文件、安装脚本和说明。校验下载文件时可用 `Get-FileHash .\dsh-knowledge-plugin-0.6.0.tgz -Algorithm SHA256`。
 
 安装 Python 依赖后，在源码根目录执行 `python -m unittest discover -s tests -p "*_test.py"`。`tests/portable_test.py` 还可在无第三方依赖时单独运行。以下为 Windows 桌面版集成验证示例，请在新终端中使用独立的临时配置。测试使用合成文档和本机模拟聊天模型。
 
@@ -125,7 +136,7 @@ $env:DSH_KB_TEST_WORKSPACE = Join-Path $HOME '.dsh\knowledge'
 $env:DSH_HOME = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 $env:DSH_KB_TEST_HOME = $env:DSH_HOME
 dsh --profile kbtest --from-default-profile web --dump-config | Out-Null
-dsh plugin --profile kbtest add (Resolve-Path .\dist\dsh-knowledge-plugin-0.5.0.tgz).Path
+dsh plugin --profile kbtest add (Resolve-Path .\dist\dsh-knowledge-plugin-0.6.0.tgz).Path
 python tests/portable_smoke.py kbtest
 # 以下验证另需已准备的模型，最后一项需要全部三款
 python tests/smoke.py kbtest
@@ -134,3 +145,7 @@ python tests/models_smoke.py kbtest
 ```
 
 若要运行界面测试，请另外安装 Chrome 和 Python Playwright 1.42+，使用上面的测试配置运行 `python tests/ui_smoke.py kbtest` 和 `python tests/chat_ui.py kbtest`。测试只允许浏览器请求临时 DSH 主机。
+
+在测试配置下可用 `python tests/model_install_smoke.py kbtest` 检查下载权限与错误处理，或运行 `python tests/model_install_ui.py kbtest` 检查模型管理界面。默认不访问外网。前者加 `--online` 会在临时环境进行一次真实依赖安装、取消重试、0.6B 模型下载、校验和检索，追加 `--reuse-weights` 可复用本机的 ONNX 权重。后者加 `--online` 将使用权重副本并通过界面实际下载分词器。
+
+Windows x64 上执行 `python tests/model_install_smoke.py kbtest --gguf-online` 可用本机模型副本测试运行时下载、校验以及 4B 和 WeMM 的推理。临时目录需要约 4.5 GB 可用空间。
