@@ -1,0 +1,136 @@
+# DSH 本地知识库
+
+在 DeepSeek Harness 侧栏中整理资料，用关键词、向量或图片召回，再在对话中选库、追问和核对引用。支持多库分组、笔记、文件、目录、网页快照、备份与恢复。
+
+## 安装和首次使用
+
+1. 从 [GitHub Releases](https://github.com/DonaldTSJ/dsh-knowledge-plugin/releases/latest) 下载 **dsh-knowledge-plugin-0.5.0.tgz**。将这个文件交给另一台机器即可安装。私有仓库需先登录有权限的账号下载。GitHub 自动生成的 Source code ZIP 用于查看源码。
+2. 在 DSH 桌面版打开「插件 → 添加插件 → 安装第三方插件」，在「包名或地址」填写下载文件的**绝对路径**，例如 `D:\Downloads\dsh-knowledge-plugin-0.5.0.tgz`。确认安装并按提示重新加载。如果已安装同名插件，请先保留原有数据和自定义配置。
+3. 在左侧打开「本地知识库」，导入一个 Markdown 或 TXT 文件，或者新建笔记，写入“青鸟门禁在每周二进行测试”。到「召回测试」搜“青鸟门禁”。在新对话点「＋ → 知识库」选择对应库即可提问。
+4. 想用语义检索、PDF、XLSX、图片或 OCR 时，按下节准备相应依赖。**安装插件不会自动下载模型、执行 pip 或导入发布者的数据。**
+
+宿主声明兼容 `>=0.2.2-rc.5 <0.3.0`，需要 Node.js 24.9+（桌面版自带）和 Python 3.11+（SQLite 需支持 FTS5 trigram）。实测环境为 Windows x64、DSH 桌面版 0.2.2-rc.5 的 Web 配置。桌面版和 Web 界面提供侧栏、选库和引用卡。纯命令行配置需要相应的工具、Agent 和会话服务，无法展示侧栏。其他系统和版本尚未逐一验证。
+
+已有 DSH CLI 时，可以按 [DSH 官方组合包安装说明](https://deepseek-harness.github.io/deepseek-harness/develop/basic/publish) 安装到所用的 Web profile。以下示例假设终端位于下载目录。
+
+```powershell
+dsh plugin --profile web add (Resolve-Path .\dsh-knowledge-plugin-0.5.0.tgz).Path
+```
+
+在桌面版 0.2.2-rc.5 的干净 profile 中，pnpm 可能提示找不到 `@deepseek-ai/dsh-tools` 和 `@deepseek-ai/schemastery` 这两个 peer。该版本由 DSH 宿主提供它们。可用 `dsh --profile web --dump-config` 检查组合包是否激活，再以实际导入和召回验证。
+
+## 准备本地模型
+
+没有 0.6B 权重或依赖时，新库默认使用关键词检索（BM25），可直接处理笔记、UTF-8 文本、Markdown 和普通 DOCX 等。准备好 0.6B 之后，新建库默认启用混合检索。**已有库保持原来的选择**，在「设置 → 嵌入模型」选择目标模型并保存即可补建索引。只安装了 4B 或 WeMM 时也需手动选择。
+
+在装有 DSH 的机器上运行。Windows PowerShell 示例针对默认桌面配置，优先使用 DSH 已准备的 Python。若使用其他 profile，请将 `desktop` 换成其名称。也可在下载解压后的源码根目录直接执行 `python setup_kb.py`。
+
+```powershell
+$dshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME '.dsh' }
+$setup = Join-Path $dshHome 'profiles\desktop\node_modules\dsh-knowledge-plugin\setup_kb.py'
+$python = Join-Path $dshHome 'dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe'
+if (-not (Test-Path -LiteralPath $python)) {
+    $app = Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($app.Path) {
+        $python = Join-Path (Split-Path $app.Path) 'resources\runtime\primary-runtime\dependencies\python\python.exe'
+    }
+}
+if (-not (Test-Path -LiteralPath $python)) { $python = 'python' }
+
+# 创建独立 Python 环境并下载默认 Qwen 0.6B
+& $python $setup
+```
+
+以下按需选择，不必全部执行。同一工作区中已校验的文件会复用。
+
+```powershell
+# 仅安装文档解析、OCR 和推理依赖
+& $python $setup --models none
+# WeMM 文字搜图、以图搜图及文本索引
+& $python $setup --models wemm
+# 三款模型和 CPU 运行时，另加可选 Vulkan
+& $python $setup --models all --vulkan
+# 只在本地检查上一步的依赖和文件
+& $python $setup --check --models all --vulkan
+```
+
+macOS 或 Linux 的默认 Web profile 可以用 `python3 "${DSH_HOME:-$HOME/.dsh}/profiles/web/node_modules/dsh-knowledge-plugin/setup_kb.py" --models local`。需要系统能安装对应的 Python 二进制依赖。**打包脚本提供的 4B 和 WeMM 运行时仅支持 Windows x64**。
+
+- 模型下载量约为 [Qwen 0.6B](https://huggingface.co/onnx-community/Qwen3-Embedding-0.6B-ONNX) 625 MB、[Qwen 4B](https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF) 2.50 GB、[WeMM 图文组件](https://huggingface.co/tencent/WeMM-Embedding-Omni-0.9B-GGUF) 1.41 GB。脚本不下载音频组件。另需 Python 依赖、[llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) 运行时及资料索引空间。使用各模型时请遵循上游许可。
+- 依赖来自 PyPI，权重来自 Hugging Face 固定版本，GGUF 运行时来自 GitHub Releases。脚本会核对模型及运行时的 SHA-256。遇到不匹配的已有文件会停止并保留原件。`--check` 仅做离线检查，`--skip-deps` 跳过虚拟环境步骤，适合已有独立 Python 环境的用户。
+- 自定义工作区请传 `--workspace "D:\MyKnowledge"` 并让 DSH 指向**同一目录**。不要把整个用户主目录设为工作区。只在自己信任的目录中使用已有的 `.venv`。
+
+## 三个本地模型
+
+1. 进入「本地知识库 → 召回测试」，在「测试模型」中选择本次检索使用的模型。切换会保留问题，不会改变库设置。选择「用 WeMM 搜图」可直接测试图片。
+2. 进入「设置 → 嵌入模型」，选好模型后点「保存设置」，该库之后的导入、召回和对话都会使用它。三个本地模型各有独立索引，原有的 0.6B 向量不需要重算。首次使用另一种模型，或新导入、重建了资料，可能需要补索引。可以先点「准备索引」再试用，也可以直接保存，等准备完成后切换。准备过程中保留设置页，暂停后下次从已提交批次继续。切换不重新解析文档，另行改动分块或解析参数需要重新索引。
+3. WeMM 下可选「文本检索」「文字搜图」「以图搜图」。输入图片描述，或选择、拖入、粘贴一张不超过 6 MiB 的图片。查询图片只用于当次本地推理，不写入资料、查询历史或上传目录。点击缩略图可查看位置、放大、翻页、下载原图和原始文档。同图按文件内容去重，重复位置可展开。缩略图和大图预览使用 JPEG，下载原图保留原始字节。
+4. WeMM「文字搜图」默认勾选「优先匹配图中文字和图题」。输入画板里的节点文字或编号，可查看命中说明和完整图片，放大后自动定位到该行。标注可以隐藏。取消勾选可复现纯视觉相似度排序。「文本检索」也会单列最多六张匹配图片。以图搜图始终使用原有 WeMM 图向量。
+5. 在对话选用的库保存 WeMM 后，询问截图、原型图或图片时可在文本片段之外附加最多三条图片位置。查画板、流程图、思维导图或短编号时，最多附加六条，均受库的 Top K 限制。展开回答下的知识库依据，点「查看图片」。工具可用 `kb_search` 的 `pictures: true` 只查图。图片检索只向对话提供来源、匹配类型和位置，像素与 OCR 抄录留在本地。核对图中细节请打开原图。
+
+| 嵌入模型 | 维度 | 本地能力 |
+| --- | ---: | --- |
+| Qwen3-Embedding-0.6B ONNX Q8 | 1,024 | CPU 文本检索 |
+| Qwen3-Embedding-4B GGUF Q4_K_M | 2,560 | 文本检索 |
+| WeMM-Embedding-Omni-0.9B GGUF Q6_K | 1,024 | 文本与原图检索，图文可跨模态匹配 |
+
+图片来源涵盖 PNG、JPEG、WebP、BMP、GIF 静态首帧和 DOCX 正文、PPTX 幻灯片、XLSX 绘图中的内嵌位图。Office 表格保留图片所在的物理行列位置。只解析包内引用，跳过外链。单张图片最多 4,000 万像素、单边 32,768 像素、24 MiB，每份最多 1,000 个可用图片位置。其他模型下导入的独立图片保留原件，准备 WeMM 后可搜。PDF 仍走原有文本和 OCR 流程。本版没有为飞书在线页、音视频或整份文档版式建视觉索引。
+
+### 画板和图中文字
+
+- 新导入的内嵌图片按原图计算本地 OCR。大图按重叠区分片识别，保存的坐标始终指向整图。识别和预览有各自上限，下载原图可查看原始分辨率。超过 1,000 行或约 48,000 字的超密图只保留识别结果的前一部分。
+- 旧版已有视觉索引时，在「设置」选 WeMM，点击「补齐图片文字」。已完成批次会保留，可以暂停。不需要切换库模型或重算旧向量。图题来自图片描述、附近短段落或表格行首，可能需要打开原文确认。无法识别文字时仍可以按画面匹配。
+- 对短编号忽略大小写及字母和数字间的空格、下划线与连字符。仅当同图出现同前缀的其他编号时，才把 OCR 末尾的字母 l 或 I 作为数字 1 的候选，并标注近似匹配。近似判断可能有误。相似度仍是原始余弦值。
+- 图片只能索引导出时可见的内容。图片搜索不会读取在线画板、展开折叠节点、跟随外部链接或还原连线结构。
+
+## 在对话中使用
+
+1. 在输入框点「＋ → 知识库」、书本按钮，或输入 `/kb` 并选择知识库命令。搜索名称或 ID，勾选一个或多个库并点「完成」。也可以用方向键定位、Tab 多选、Enter 确认。Esc 放弃本次修改。
+2. 已选库显示在输入框上方，后续提问沿用同一组库。可以先问“白鹭巡检站周几检修”，再追问“那进去要带什么？”或“请展开 [K1]”。这些例子需要库里先有对应资料。
+3. 展开回答下方的「知识库」查看当轮召回的原文、库名、文档和片段位置。「已引用」表示回答文字里出现了对应编号。点「查看当前文档」核对当前版本。模型生成的编号若与证据不符会提示。编号匹配不能替代事实核对。
+4. 点标签的 × 去掉单库，清空并确认可暂停本会话检索。已有 Agent 权限时可以切回「跟随 Agent」。新会话单独选库。管理入口可打开资料页。
+
+### 检索与隐私
+
+- 在 DSH 的 `agent/pre-step` 阶段检索。只取用户问题，超长问题保留首尾共 2,000 个字符。识别为追问时最多结合三个先前用户问题。支持按上一轮的明确引用重查尚在库内的片段。同轮工具继续执行时不重复注入。
+- 当前会话、Agent 实例和预设共同限制访问范围。新问题提交时记录可读库，真正检索与工具深读时再核对，排队期间新增的授权不会扩大已提交问题的范围。自动召回不写入侧栏的查询历史。
+- 有效片段以独立的上下文消息交给对话模型，不改写用户草稿。原文按库排名交错合并，去掉重复内容并按需补邻段，正文总预算 12,000 字符。模型可用 `kb_search` 补搜，用 `kb_read` 分页、指定片段或按行匹配正则，使用返回的编号标识来源。
+- **选库后，命中原文会随问题交给当前聊天模型，保存在 DSH 会话记录中。** 使用云端聊天模型时这部分内容将离开本机。自定义嵌入服务还会收到当前查询，重排服务会收到查询与候选正文。默认嵌入在本机运行。
+- 发给聊天、远端嵌入和重排服务的文本会遮挡能直接识别的飞书及 Lark 机器人回调地址。该保护不覆盖所有私密字段、拆散的地址、用户直接发送的消息和第三方文档解析，仍要遵守资料使用权限。
+- 新问题进入时，用 DSH 的会话替换事件移出前轮自动摘录和本插件的工具结果。旧轮的证据仍可回看。移除库不会抹掉既往对话、已生成的回答或摘要。需要完全分离话题时请新建会话。
+
+## 使用
+
+从 DSH 左侧打开「本地知识库」，选库后导入资料。处理就绪后可查看正文、Chunks 和原件，在「召回测试」中验证相关片段。会话和 Agent 的可检索库在「绑定与备份」中设置。工具支持 `kb_search`、`kb_read`、`kb_list`、`kb_manage`，保留 `kb_import` 和 `kb_recall`。
+
+停用嵌入时执行 BM25，启用嵌入时执行 BM25、余弦与排名融合。设置可配置结构／分隔符分块、分块大小、重叠、Top K、自定义嵌入和重排。外部解析器选项包括 Open MinerU、PaddleOCR-VL、MinerU、Doc2X、Mistral OCR。自定义模型支持 OpenAI 兼容的嵌入接口和兼容重排接口。通过 DSH 凭据服务保存密钥，或使用现有环境变量引用。面板的本地导入和召回无需聊天模型。
+
+## 数据位置与升级
+
+- 默认工作区是 `$DSH_HOME/knowledge`，未设置 `DSH_HOME` 时为 `~/.dsh/knowledge`。同一个 DSH_HOME 的多个 profile 默认共享该目录，需隔离时分别指定工作区。插件卸载或更新不主动删除资料。
+- `local-knowledge` 配置行支持 `workspace`、`python`、`model`、`library` 和 `legacyLibrary`。工作区按显式配置、`DSH_KB_WORKSPACE`、默认目录的顺序确定。Python 依次尝试显式配置、`DSH_KB_PYTHON`、工作区 `.venv`、DSH 主运行时和系统 Python。若已指定解释器，请确保它也安装了 `requirements.txt` 中的依赖，或改为指定安装脚本创建的解释器。更改环境变量后需重新启动宿主。
+- 从旧版本升级且之前未指定工作区时，请将 `workspace` 指向旧的工作区根目录再启动，以便继续使用原库。请先备份。新版库位于 `.dsh-knowledge/v2/index.sqlite`，首次初始化可读取 `.dsh-knowledge/index.sqlite` 并保留旧文件。上传文件和备份也在 `.dsh-knowledge` 中。浏览器单文件上限 10 MiB，工作区工具支持最大 64 MiB。
+- 工作区下的 `models/Qwen3-Embedding-0.6B-ONNX` 为默认模型目录，两个 GGUF 目录及 `runtime/llama-b13171` 与其同级。模型、分词器和运行时的文件名与校验值见 [安装脚本](./setup_kb.py)。GGUF 优先 Vulkan，启动失败回退 CPU，也可设置 `DSH_KB_CPU_ONLY=1`。推理进程仅监听回环地址，使用随机密钥，工作结束后退出。
+- 文本 PDF 使用 pypdf。扫描件请选择「本地文档解析」，依赖 pypdfium2、RapidOCR 和 Pillow。XLSX 使用 openpyxl。旧版 DOC、XLS 和 RTF 需要另装 LibreOffice。遇到缺少模块的提示时先运行 `setup_kb.py --models none`。
+
+## 构建与验证
+
+使用 `python scripts/package_plugin.py` 生成 `dist/` 内的 .tgz 和 SHA-256 校验文件。脚本调用 npm pack，仅打包白名单内的运行文件、安装脚本和说明。校验下载文件时可用 `Get-FileHash .\dsh-knowledge-plugin-0.5.0.tgz -Algorithm SHA256`。
+
+安装 Python 依赖后，在源码根目录执行 `python -m unittest discover -s tests -p "*_test.py"`。`tests/portable_test.py` 还可在无第三方依赖时单独运行。以下为 Windows 桌面版集成验证示例，请在新终端中使用独立的临时配置。测试使用合成文档和本机模拟聊天模型。
+
+```powershell
+$env:DSH_KB_TEST_EXE = (Read-Host 'DeepSeek Harness.exe 的完整路径')
+$env:DSH_KB_TEST_WORKSPACE = Join-Path $HOME '.dsh\knowledge'
+$env:DSH_HOME = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+$env:DSH_KB_TEST_HOME = $env:DSH_HOME
+dsh --profile kbtest --from-default-profile web --dump-config | Out-Null
+dsh plugin --profile kbtest add (Resolve-Path .\dist\dsh-knowledge-plugin-0.5.0.tgz).Path
+python tests/portable_smoke.py kbtest
+# 以下验证另需已准备的模型，最后一项需要全部三款
+python tests/smoke.py kbtest
+python tests/chat_smoke.py kbtest
+python tests/models_smoke.py kbtest
+```
+
+若要运行界面测试，请另外安装 Chrome 和 Python Playwright 1.42+，使用上面的测试配置运行 `python tests/ui_smoke.py kbtest` 和 `python tests/chat_ui.py kbtest`。测试只允许浏览器请求临时 DSH 主机。
