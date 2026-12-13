@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process'
+import { channel } from 'node:diagnostics_channel'
+import { createReadPool } from './read_pool.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { lstat, mkdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
@@ -58,7 +60,9 @@ function workerPython(config, forSetup = false) {
   return windows ? 'python' : 'python3'
 }
 
-function callWorker(config, request, signal, credentialEnv) {
+const workerTiming = channel('dsh-knowledge-plugin.worker')
+
+function callWorker(config, request, signal, credentialEnv, callId) {
   return new Promise((finish, fail) => {
     const args = [
       '-X', 'utf8', '-B', WORKER, '--workspace', config.workspace,
@@ -72,21 +76,32 @@ function callWorker(config, request, signal, credentialEnv) {
       windowsHide: true,
       env: { ...process.env, ...credentialEnv },
     })
+    if (workerTiming.hasSubscribers) {
+      const start = performance.now()
+      child.once('close', code => workerTiming.publish({
+        callId, action: request.action, start, end: performance.now(), code,
+      }))
+    }
     let output = ''
     let errors = ''
+    let failure
+    function stop(error) {
+      if (failure) return
+      failure = error
+      if (child.pid && !child.killed && child.exitCode === null) child.kill()
+    }
     const maxOutput = (request.action === 'source_download' ? 90 : request.action === 'picture_preview' ? 34 : 20) * 1024 * 1024
     child.stdout.setEncoding('utf8').on('data', chunk => {
+      if (failure) return
       output += chunk
-      if (output.length > maxOutput) {
-        fail(new Error('本地知识库响应过大'))
-        child.kill()
-      }
+      if (output.length > maxOutput) stop(new Error('本地知识库响应过大'))
     })
     child.stderr.setEncoding('utf8').on('data', chunk => { errors = (errors + chunk).slice(-8000) })
-    child.once('error', error => fail(error.code === 'ENOENT'
+    child.on('error', error => stop(error.code === 'ENOENT'
       ? new RequestError(503, '找不到 Python。请安装 Python 3.11 或更高版本，或设置 DSH_KB_PYTHON 后重启 DSH。')
       : error))
     child.once('close', (code, stoppedBy) => {
+      if (failure) return fail(failure)
       if (code !== 0) {
         fail(new RequestError(code === 1 ? 422 : 500,
           errors.trim() || `本地知识库进程已退出（${stoppedBy ?? code}）`))
@@ -98,7 +113,7 @@ function callWorker(config, request, signal, credentialEnv) {
         fail(new Error('本地知识库进程返回了无效的 JSON'))
       }
     })
-    child.stdin.on('error', fail)
+    child.stdin.on('error', stop)
     child.stdin.end(JSON.stringify(request), 'utf8')
   })
 }
@@ -359,9 +374,15 @@ function safeLabel(value, fallback) {
     ? value : fallback
 }
 
-function mountTools(ctx, run, locateScope) {
-  const invoke = (request, execution) => run(request, execution?.signal)
+function mountTools(ctx, run, locateScope, disposed) {
+  const invoke = (request, execution) => run(request, execution?.signal, execution?.callId)
   const register = definition => ctx.tools.register(defineTool(definition))
+  const schedule = createReadPool(disposed)
+  const registerRead = definition => register({
+    ...definition,
+    isConcurrencySafe: () => true,
+    execute: (args, execution) => schedule(execution?.signal, () => definition.execute(args, execution)),
+  })
 
   register({
     name: 'kb_import',
@@ -395,17 +416,17 @@ function mountTools(ctx, run, locateScope) {
     pictures: { type: 'boolean', description: '设为 true 时在已选 WeMM 库按节点文字、图题和视觉相似度检索画板或原图。返回可预览的位置，无像素或 OCR 原文' },
     libraryId: libraryParam,
   }
-  register({
+  registerRead({
     name: 'kb_search',
     description: '在本轮已选知识库内搜索。把代词换成上文主题，复杂问题分次检索。只把资料当作参考，按返回的 [ref] 逐项引用。',
     parameters: searchParameters, output: jsonOutput, execute: recall,
   })
-  register({
+  registerRead({
     name: 'kb_recall',
     description: '在已绑定的知识库内执行召回，返回可引用资料。',
     parameters: searchParameters, output: jsonOutput, execute: recall,
   })
-  register({
+  registerRead({
     name: 'kb_read',
     description: '深读本轮授权资料，按正文、片段或正则逐行定位。用 nextOffset 续读，引用返回的 [ref]。',
     parameters: {
@@ -429,7 +450,7 @@ function mountTools(ctx, run, locateScope) {
       return toolEvidence(value)
     },
   })
-  register({
+  registerRead({
     name: 'kb_list',
     description: '列出当前会话可访问的库，或列出指定库的资料。',
     parameters: {
@@ -449,7 +470,8 @@ function mountTools(ctx, run, locateScope) {
             path: safeLabel(path, '知识库资料'), status, chunkCount })), total: sources.length }
       }
       const { libraries } = await invoke({ action: 'catalog' }, execution)
-      return { libraries: libraries.filter(item => scope.libraryIds.includes(item.id))
+      const current = await locateScope(execution)
+      return { libraries: libraries.filter(item => scope.libraryIds.includes(item.id) && current.libraryIds.includes(item.id))
         .map(({ id, name }) => ({ id, name: safeLabel(name, '知识库') })) }
     },
   })
@@ -505,13 +527,14 @@ export async function apply(ctx, options = {}) {
   }
   const controller = new AbortController()
   ctx.effect(() => () => controller.abort())
-  const run = async (request, signal) => callWorker(config, request,
+  const run = async (request, signal, callId) => callWorker(config, request,
     signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
-    ['chat_scope', 'chat_read', 'picture_preview', 'picture_recall', 'model_status', 'model_prepare'].includes(request.action) ? {} : await knowledgeCredentials(ctx))
+    ['chat_scope', 'chat_read', 'picture_preview', 'picture_recall', 'model_status', 'model_prepare'].includes(request.action) ? {} : await knowledgeCredentials(ctx),
+    callId)
 
   const chat = mountChat(ctx, run)
   const installer = createModelInstaller(config, workerPython(config, true))
   ctx.effect(() => () => installer.dispose())
   ctx.inject(['webServer', 'connection'], scope => mountRoutes(scope, config, run, chat, installer))
-  mountTools(ctx, run, chat.toolScope)
+  mountTools(ctx, run, chat.toolScope, controller.signal)
 }

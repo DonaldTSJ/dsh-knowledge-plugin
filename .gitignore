@@ -22,6 +22,7 @@ Thumbs.db
 # Only the self-contained synthetic test suite belongs in this repository.
 /tests/*
 !/tests/fixture.mjs
+!/tests/read_pool.test.mjs
 !/tests/smoke.py
 !/tests/chat_smoke.py
 !/tests/chat_ui.py

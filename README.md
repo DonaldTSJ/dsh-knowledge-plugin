@@ -2,10 +2,12 @@
 
 在 DeepSeek Harness 侧栏中整理资料，用关键词、向量或图片召回，再在对话中选库、追问和核对引用。支持多库分组、笔记、文件、目录、网页快照、备份与恢复。
 
+**v0.6.1** 支持 Agent 在同一步并行补查两条线索。升级自 v0.6.0 时请沿用原工作区，无需重建索引或重新下载模型。查看[更新日志](https://github.com/DonaldTSJ/dsh-knowledge-plugin/blob/v0.6.1/CHANGELOG.md)。
+
 ## 安装和首次使用
 
-1. 从 [GitHub Releases](https://github.com/DonaldTSJ/dsh-knowledge-plugin/releases/latest) 下载 **dsh-knowledge-plugin-0.6.0.tgz**。将这个文件交给另一台机器即可安装。私有仓库需先登录有权限的账号下载。GitHub 自动生成的 Source code ZIP 用于查看源码。
-2. 在 DSH 桌面版打开「插件 → 添加插件 → 安装第三方插件」，在「包名或地址」填写下载文件的**绝对路径**，例如 `D:\Downloads\dsh-knowledge-plugin-0.6.0.tgz`。确认安装并按提示重新加载。如果已安装同名插件，请先保留原有数据和自定义配置。
+1. 从 [GitHub Releases](https://github.com/DonaldTSJ/dsh-knowledge-plugin/releases/latest) 下载 **dsh-knowledge-plugin-0.6.1.tgz**。将这个文件交给另一台机器即可安装。私有仓库需先登录有权限的账号下载。GitHub 自动生成的 Source code ZIP 用于查看源码。
+2. 在 DSH 桌面版打开「插件 → 添加插件 → 安装第三方插件」，在「包名或地址」填写下载文件的**绝对路径**，例如 `D:\Downloads\dsh-knowledge-plugin-0.6.1.tgz`。确认安装并按提示重新加载。如果已安装同名插件，请先保留原有数据和自定义配置。
 3. 在左侧打开「本地知识库」，导入一个 Markdown 或 TXT 文件，或者新建笔记，写入“青鸟门禁在每周二进行测试”。到「召回测试」搜“青鸟门禁”。在新对话点「＋ → 知识库」选择对应库即可提问。
 4. 需要语义检索或搜图时，打开「设置 → 嵌入模型 → 模型下载与管理」，可直接在插件内下载安装。**安装插件不会自动下载模型、执行 pip 或导入发布者的数据。**
 
@@ -14,7 +16,7 @@
 已有 DSH CLI 时，可以按 [DSH 官方组合包安装说明](https://deepseek-harness.github.io/deepseek-harness/develop/basic/publish) 安装到所用的 Web profile。以下示例假设终端位于下载目录。
 
 ```powershell
-dsh plugin --profile web add (Resolve-Path .\dsh-knowledge-plugin-0.6.0.tgz).Path
+dsh plugin --profile web add (Resolve-Path .\dsh-knowledge-plugin-0.6.1.tgz).Path
 ```
 
 在桌面版 0.2.2-rc.5 的干净 profile 中，pnpm 可能提示找不到 `@deepseek-ai/dsh-tools` 和 `@deepseek-ai/schemastery` 这两个 peer。该版本由 DSH 宿主提供它们。可用 `dsh --profile web --dump-config` 检查组合包是否激活，再以实际导入和召回验证。
@@ -105,6 +107,7 @@ macOS 或 Linux 的默认 Web profile 可以用 `python3 "${DSH_HOME:-$HOME/.dsh
 
 - 在 DSH 的 `agent/pre-step` 阶段检索。只取用户问题，超长问题保留首尾共 2,000 个字符。识别为追问时最多结合三个先前用户问题。支持按上一轮的明确引用重查尚在库内的片段。同轮工具继续执行时不重复注入。
 - 当前会话、Agent 实例和预设共同限制访问范围。新问题提交时记录可读库，真正检索与工具深读时再核对，排队期间新增的授权不会扩大已提交问题的范围。自动召回不写入侧栏的查询历史。
+- 支持同一步提交多个只读请求。每个插件实例的 `kb_search`、`kb_recall`、`kb_read` 和 `kb_list` 共用两个执行名额，按到达顺序排队。宿主仍可限制并行度。导入和管理未声明并发安全。此上限不包括会话自动召回和侧栏操作。并行搜索会同时加载模型，显存较小时可能更慢。
 - 有效片段以独立的上下文消息交给对话模型，不改写用户草稿。原文按库排名交错合并，去掉重复内容并按需补邻段，正文总预算 12,000 字符。模型可用 `kb_search` 补搜，用 `kb_read` 分页、指定片段或按行匹配正则，使用返回的编号标识来源。
 - **选库后，命中原文会随问题交给当前聊天模型，保存在 DSH 会话记录中。** 使用云端聊天模型时这部分内容将离开本机。自定义嵌入服务还会收到当前查询，重排服务会收到查询与候选正文。默认嵌入在本机运行。
 - 发给聊天、远端嵌入和重排服务的文本会遮挡能直接识别的飞书及 Lark 机器人回调地址。该保护不覆盖所有私密字段、拆散的地址、用户直接发送的消息和第三方文档解析，仍要遵守资料使用权限。
@@ -126,7 +129,9 @@ macOS 或 Linux 的默认 Web profile 可以用 `python3 "${DSH_HOME:-$HOME/.dsh
 
 ## 构建与验证
 
-使用 `python scripts/package_plugin.py` 生成 `dist/` 内的 .tgz 和 SHA-256 校验文件。脚本调用 npm pack，仅打包白名单内的运行文件、安装脚本和说明。校验下载文件时可用 `Get-FileHash .\dsh-knowledge-plugin-0.6.0.tgz -Algorithm SHA256`。
+在源码根目录执行 `node --test tests/read_pool.test.mjs` 验证只读工具排队、取消和失败恢复。DSH 在同一工具批次内独占执行写操作，不提供跨会话的全局写锁。
+
+使用 `python scripts/package_plugin.py` 生成 `dist/` 内的 .tgz 和 SHA-256 校验文件。脚本调用 npm pack，仅打包白名单内的运行文件、安装脚本和说明。校验下载文件时可用 `Get-FileHash .\dsh-knowledge-plugin-0.6.1.tgz -Algorithm SHA256`。
 
 安装 Python 依赖后，在源码根目录执行 `python -m unittest discover -s tests -p "*_test.py"`。`tests/portable_test.py` 还可在无第三方依赖时单独运行。以下为 Windows 桌面版集成验证示例，请在新终端中使用独立的临时配置。测试使用合成文档和本机模拟聊天模型。
 
@@ -136,7 +141,7 @@ $env:DSH_KB_TEST_WORKSPACE = Join-Path $HOME '.dsh\knowledge'
 $env:DSH_HOME = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 $env:DSH_KB_TEST_HOME = $env:DSH_HOME
 dsh --profile kbtest --from-default-profile web --dump-config | Out-Null
-dsh plugin --profile kbtest add (Resolve-Path .\dist\dsh-knowledge-plugin-0.6.0.tgz).Path
+dsh plugin --profile kbtest add (Resolve-Path .\dist\dsh-knowledge-plugin-0.6.1.tgz).Path
 python tests/portable_smoke.py kbtest
 # 以下验证另需已准备的模型，最后一项需要全部三款
 python tests/smoke.py kbtest
