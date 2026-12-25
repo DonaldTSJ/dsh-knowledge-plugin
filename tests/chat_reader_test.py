@@ -1,4 +1,4 @@
-"""Check kb_read against synthetic, in-memory LibraryStore sources."""
+"""Check local_kb_read against synthetic, in-memory LibraryStore sources."""
 
 import json
 from pathlib import Path
@@ -30,6 +30,45 @@ class ChatReadTest(unittest.TestCase):
 
     def read(self, **kwargs):
         return read_source(self.store, {**self.args, **kwargs})
+
+    def test_manual_recall_preserves_explicit_search_and_read(self):
+        call = self.store.dispatch
+        target = dict(type='agent', id='fixture', libraryIds=['default'])
+        scope = dict(sessionId='one', agentId='one', presetId='fixture')
+        query = dict(action='chat_retrieve', query='北岸通知', libraryIds=['default'], **scope)
+        self.assertTrue(self.store.chat_scope(scope)['autoRecall'])
+        call(dict(action='scope_set', autoRecall=False, **target))
+        self.assertFalse(call(dict(action='scope_set', **target))['autoRecall'])
+        selected = self.store.chat_scope(dict(scope, catalog=True))
+        self.assertEqual([lib['id'] for lib in selected['libraries']], ['default'])
+        self.assertFalse(selected['autoRecall'])
+        self.assertEqual(call(dict(query, automatic=True))['results'], [])
+        self.assertEqual(call(dict(query, history=[], pins=[]))['results'], [])
+        self.assertTrue(call(query)['results'])
+        self.assertEqual(call(dict(action='chat_read', **self.args, **scope))['text'], self.text)
+        self.assertEqual(self.store.chat_scope(dict(scope, libraryIds=[]))['libraryIds'], [])
+        self.assertEqual(call(query)['results'], [])
+        self.assertFalse(self.store.chat_scope(dict(scope, inherit=True))['autoRecall'])
+        self.assertTrue(self.store.chat_scope(dict(scope, presetId='other'))['autoRecall'])
+        with self.assertRaises(ValueError):
+            call(dict(action='scope_set', autoRecall=0, **target))
+        call(dict(action='scope_set', autoRecall=True, **target))
+        self.assertTrue(call(dict(query, automatic=True))['results'])
+
+    def test_enclosing_imported_chunk(self):
+        db = self.store.db
+        source = self.args['sourceId']
+        db.execute('DELETE FROM chunks WHERE source_id=?', (source,))
+        db.executemany('INSERT INTO chunks(source_id,number,text) VALUES (?,?,?)',
+                       [(source, 1, self.text[8:13]), (source, 2, self.text[4:22])])
+        result = self.read(chunk=2)['results'][0]
+        self.assertEqual((result['offset'], result['endOffset'], result['chunk']), (4, 22, 2))
+        db.execute('UPDATE sources SET preview=? WHERE id=?', (self.text + self.text[4:22], source))
+        # A later, ordered match still takes priority.
+        self.assertEqual(self.read(chunk=2)['results'][0]['offset'], len(self.text))
+        db.execute('UPDATE chunks SET text=? WHERE source_id=? AND number=2', (self.text[0:4], source))
+        with self.assertRaises(ValueError):
+            self.read(chunk=2)
 
     def test_full_and_chunk_pagination(self):
         self.assertEqual(self.store.dispatch({'action': 'chat_read', **self.args})['text'], self.text)

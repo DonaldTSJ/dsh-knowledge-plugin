@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import shutil
+import sys
 import subprocess
 import tempfile
 from html.parser import HTMLParser
@@ -16,7 +17,7 @@ from zipfile import BadZipFile, ZipFile
 from kb_providers import fetch_web, parse_pdf_remote, probe_pdf_remote, remote_embed, rerank
 
 DOCUMENT_EXTENSIONS = frozenset(
-    ".pdf .docx .doc .pptx .xlsx .xls .odt .odp .ods .rtf .md .markdown .txt .csv .html .htm .epub".split()
+    ".pdf .docx .doc .ppt .pptx .base .xlsx .xls .odt .odp .ods .rtf .md .markdown .txt .csv .html .htm .epub".split()
 )
 MAX_ENTRY_BYTES = 24 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 160 * 1024 * 1024
@@ -85,9 +86,11 @@ def _member(archive, path):
 
 def _xml(archive, path):
     data = _member(archive, path)
-    if re.search(br"<!\s*(?:DOCTYPE|ENTITY)\b", data, re.I):
-        raise ValueError("文档包含不支持的 XML 声明。")
-    return ElementTree.fromstring(data)
+    # Reject actual DTDs before parsing their subsets, not markup in CDATA.
+    class NoDTD(ElementTree.TreeBuilder):
+        def doctype(self, name, pubid, system):
+            raise ValueError("文档包含不支持的 XML 声明。")
+    return ElementTree.fromstring(data, parser=ElementTree.XMLParser(target=NoDTD()))
 
 
 def _text_node(element):
@@ -127,37 +130,8 @@ def _word(data):
 
 
 def _workbook(data):
-    try:
-        from openpyxl import load_workbook
-    except ImportError as error:
-        raise ValueError("读取 XLSX 需要 openpyxl。") from error
-    with _checked_archive(data) as archive:
-        for entry in archive.infolist():
-            if entry.filename.endswith(".xml") and entry.file_size > MAX_ENTRY_BYTES:
-                raise ValueError("Excel 表格中的单个组件过大。")
-    book = load_workbook(io.BytesIO(data), read_only=True, data_only=True, keep_links=False)
-    sections, length = [], 0
-    try:
-        for sheet in book:
-            rows = [f"## {sheet.title}"]
-            # Ignore the file's declared dimension; malformed workbooks often claim A1:XFD1048576.
-            sheet.reset_dimensions()
-            for row in sheet.values:
-                if not any(value is not None for value in row):
-                    continue
-                cells = [str(value) if value is not None else "" for value in row]
-                while cells and not cells[-1]:
-                    cells.pop()
-                text = " | ".join(cells)
-                length += len(text)
-                if length > MAX_TEXT:
-                    raise ValueError("Excel 提取文本过长。")
-                rows.append(text)
-            if len(rows) > 1:
-                sections.append("\n".join(rows))
-    finally:
-        book.close()
-    return "\n\n".join(sections)
+    from materials import workbook
+    return workbook(data)
 
 
 def _slides(data):
@@ -277,16 +251,19 @@ def _epub(data):
 
 def _office_convert(path, data):
     requested = os.environ.get("DSH_KB_SOFFICE")
+    private = Path(sys.prefix) / "../tools/LibreOffice/program/soffice.com"
+    if not requested and private.is_file():
+        requested = str(private.resolve())
     executable = requested or shutil.which("soffice") or shutil.which("libreoffice")
     if not executable and os.name == "nt":
         candidate = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "LibreOffice" / "program" / "soffice.com"
         if candidate.is_file():
             executable = str(candidate)
     if not executable:
-        raise ValueError("导入旧版 DOC、XLS 或 RTF 需要本机 LibreOffice，可用 DSH_KB_SOFFICE 指定路径。")
+        raise ValueError("旧版文档及 PPT 整页渲染 需要本机 LibreOffice，可用 DSH_KB_SOFFICE 指定路径。")
 
     extension = path.suffix.lower()
-    output_format = {".doc": "docx", ".xls": "xlsx", ".rtf": "txt:Text (encoded):UTF8"}[extension]
+    output_format = {".pptx": "pdf", ".ppt": "pdf", ".doc": "docx", ".xls": "xlsx", ".rtf": "txt:Text (encoded):UTF8"}[extension]
     with tempfile.TemporaryDirectory(prefix="dsh-kb-office-", ignore_cleanup_errors=True) as directory:
         root = Path(directory)
         profile = root / "profile" / "user"
@@ -314,7 +291,7 @@ def _office_convert(path, data):
         ]
         try:
             result = subprocess.run(
-                args, capture_output=True, timeout=55,
+                args, capture_output=True, timeout=120,
                 env={**os.environ, "LIBO_UPDATER_URL": (root / "disabled-update").as_uri()},
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
@@ -326,6 +303,8 @@ def _office_convert(path, data):
         if converted.stat().st_size > MAX_ENTRY_BYTES:
             raise ValueError("转换后的文档过大。")
         output = converted.read_bytes()
+    if extension in {".ppt", ".pptx"}:
+        return output
     if extension == ".doc":
         return _word(output)
     if extension == ".xls":
@@ -379,7 +358,16 @@ def _pdf_pages(content, use_ocr):
     return result
 
 
-def parse_document(path, content, processor=None):
+def parse_document(path, content, processor=None, *, nested=False):
+    from materials import attachment_pages
+    pages = _parse_main(path, content, processor)
+    if nested:
+        return pages
+    extra = list(attachment_pages(content, Path(path).suffix.lower()))
+    return pages + extra
+
+
+def _parse_main(path, content, processor=None):
     """Return the parsed text segments, with 1-based PDF page numbers where available."""
     path = Path(path)
     extension = path.suffix.lower()
@@ -390,12 +378,20 @@ def parse_document(path, content, processor=None):
     processor = processor or {}
     kind = processor.get("kind")
     try:
+        if extension == ".ppt":
+            return _pdf_pages(_office_convert(path, content), False)
         if extension == ".pdf":
             if kind in LOCAL_PDF_PROCESSORS:
                 return _pdf_pages(content, kind in {"local", "local-doc", "local-document"})
             return parse_pdf_remote(path, content, processor)
         if extension == ".docx":
             text = _word(content)
+        elif extension == ".base":
+            from materials import base_tables
+            text = base_tables(content)
+        elif extension == ".csv":
+            from materials import csv_table
+            text = csv_table(content)
         elif extension == ".xlsx":
             text = _workbook(content)
         elif extension == ".pptx":

@@ -10,7 +10,7 @@ import { promisify } from 'node:util'
 
 const run = promisify(execFile)
 const script = fileURLToPath(new URL('./setup_kb.py', import.meta.url))
-const models = new Set(['local', 'qwen4', 'wemm'])
+const models = new Set(['local', 'qwen4', 'wemm', 'gemma2'])
 const active = job => job?.state === 'running' || job?.state === 'cancelling'
 
 function reject(status, message) {
@@ -135,7 +135,7 @@ export function createModelInstaller(config, python) {
     if (request.action !== 'model_install' || !models.has(request.kind) || request.confirm !== true
         || (request.vulkan !== undefined && typeof request.vulkan !== 'boolean')
         || (request.check !== undefined && typeof request.check !== 'boolean')
-        || (request.vulkan && request.kind === 'local')
+        || (request.vulkan && !['wemm', 'qwen4'].includes(request.kind))
         || Object.keys(request).some(key => !['action', 'kind', 'confirm', 'vulkan', 'check'].includes(key))) {
       reject(400, '请选择内置模型并确认操作。')
     }

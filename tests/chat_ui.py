@@ -1,6 +1,7 @@
 """Drive DSH's + menu and composer against isolated, synthetic local libraries."""
 
 from pathlib import Path
+import os
 import sys
 import tempfile
 from urllib.parse import quote, urlsplit
@@ -23,25 +24,40 @@ def check_answer(page, editor, chips):
     expect(editor).to_have_text("星河项目的出库复核口令是什么？")
     expect(page.get_by_role("button", name="选择模型，当前 知识库离线演练")).to_be_visible()
     page.get_by_role("button", name="发送消息", exact=True).click()
-    evidence = page.locator("details.dsh-kb-evidence").first
-    expect(evidence.locator("summary")).to_contain_text("已引用 1 条", timeout=40_000)
+    summary = page.locator(".dsh-kb-evidence .kb-cite-summary").first
+    expect(summary).to_contain_text("已引用 1 条", timeout=40_000)
     expect(chips).to_contain_text("星河手册")
-    evidence.locator("summary").click()
-    expect(evidence).to_contain_text("[K1]")
+    inline = page.locator("button.dsh-kb-inline").first
+    expect(inline).to_be_visible()
+    expect(inline).to_have_attribute("data-index","1")
+    expect(inline).to_have_text("[K1]")
+    inline.hover()
+    expect(page.get_by_role("tooltip").filter(has_text="出库规则.md")).to_contain_text("天蓝")
+    if os.environ.get("KB_ARTIFACTS"):
+        page.screenshot(path=Path(os.environ["KB_ARTIFACTS"])/"chat-hover.png")
+    inline.click()
+    evidence = page.get_by_role("dialog", name="知识库依据", exact=True)
+    expect(evidence.locator("article[aria-current]")).to_be_visible()
     expect(evidence).to_contain_text("出库规则.md")
     expect(evidence).to_contain_text("天蓝")
     expect(evidence).not_to_contain_text("浅绿")
+    if os.environ.get("KB_ARTIFACTS"):
+        page.screenshot(path=Path(os.environ["KB_ARTIFACTS"])/"chat-drawer.png")
     evidence.get_by_role("button", name="查看当前文档 K1", exact=True).click()
     preview = page.get_by_role("dialog", name="出库规则.md", exact=True)
     expect(preview.locator('li[aria-current="true"]')).to_contain_text("天蓝")
     preview.get_by_role("button", name="关闭", exact=True).click()
+    expect(evidence).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(evidence).to_be_hidden()
     editor.click()
     editor.press_sequentially("那它呢？")
     editor.press("Enter")
-    followup = page.locator("details.dsh-kb-evidence").nth(1)
-    expect(followup.locator("summary")).to_contain_text("已结合前文", timeout=20_000)
-    followup.locator("summary").click()
-    expect(followup).to_contain_text("天蓝")
+    followup = page.locator(".dsh-kb-evidence .kb-cite-summary").nth(1)
+    expect(followup).to_contain_text("已结合前文", timeout=20_000)
+    followup.click()
+    expect(evidence).to_contain_text("天蓝")
+    page.keyboard.press("Escape")
     page.get_by_role("button", name="新建会话", exact=True).first.click()
     expect(chips).to_be_hidden()
     expect(page.get_by_role("button", name="选择知识库", exact=True)).to_be_visible()
@@ -58,14 +74,15 @@ def check_answer(page, editor, chips):
     page.get_by_role("treeitem").filter(has_text="星河项目的出库").click()
     expect(chips).to_contain_text("星河手册")
     expect(chips).not_to_contain_text("山川手册")
-    expect(followup.locator("summary")).to_contain_text("已结合前文")
+    expect(followup).to_contain_text("已结合前文")
+    expect(page.locator("button.dsh-kb-inline")).to_have_count(2)
     chips.get_by_role("button", name="移除知识库 星河手册").click()
     expect(chips).to_be_hidden()
     editor.click()
     editor.press_sequentially("星河项目的出库复核口令是什么？")
     editor.press("Enter")
     expect(page.get_by_text("演练回答（没有依据）", exact=False).first).to_be_visible(timeout=20_000)
-    expect(page.locator("details.dsh-kb-evidence")).to_have_count(2)
+    expect(page.locator(".dsh-kb-evidence")).to_have_count(2)
     print("DSH chat: first prompt, follow-up, cited source preview, /kb, session isolation, return and disable passed.")
 
 

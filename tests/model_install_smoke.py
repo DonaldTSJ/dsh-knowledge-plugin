@@ -54,7 +54,7 @@ def offline(profile):
                             dict(check='true'), dict(kind='wemm', vulkan='0')):
                 host.rpc(**{**args, **invalid}, expected=400)
             result = host.rpc('model_inventory')
-            assert result['job'] is None and {m['kind'] for m in result['models']} == {'local', 'qwen4', 'wemm'}
+            assert result['job'] is None and {m['kind'] for m in result['models']} == {'local', 'qwen4', 'wemm', 'gemma2'}
             assert not any(m['installed'] for m in result['models'])
             model.mkdir(parents=True)
             broken = model / 'tokenizer.json'

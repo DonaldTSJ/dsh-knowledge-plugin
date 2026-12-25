@@ -72,6 +72,24 @@ def _chunk_spans(store, source, text, wanted):
         if page is not None and page != previous_page:
             cursor = previous_end
         start = text.find(body, max(cursor, previous_end - len(body) + 1))
+        # Long attachment chunks repeat the provenance header. The preview keeps
+        # it once, so locate the continuation only inside that attachment.
+        if start < 0 and body.startswith('【附件 ') and '\n' in body:
+            title, _, part = body.partition('\n')
+            boundary = text.rfind(title + '\n', 0, previous_end + 1)
+            if boundary >= 0 and part:
+                stop = text.find('\n\n【附件 ', boundary+len(title))
+                candidate = text.find(part, max(boundary+len(title)+1, cursor),
+                                      stop if stop >= 0 else len(text))
+                if candidate >= 0:
+                    start, body = candidate, part
+        # An imported chunk may fully enclose the preceding one. Only recover
+        # an unambiguous match, without moving across a page boundary.
+        if start < 0 and body and spans and page is None and previous_page is None:
+            candidate = text.find(body)
+            if (0 <= candidate < spans[-1][0] and candidate + len(body) > previous_end
+                    and text.find(body, candidate + 1) == -1):
+                start = candidate
         if start < 0 or not body:
             if wanted == number:
                 raise ValueError('片段与正文不一致，请重新索引。')

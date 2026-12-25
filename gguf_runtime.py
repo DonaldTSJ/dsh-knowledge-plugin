@@ -211,7 +211,7 @@ class Wemm:
                 response = self._conn.getresponse()
                 raw = response.read()
                 break
-            except (RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+            except (RemoteDisconnected, ConnectionError, TimeoutError):
                 self._conn.close()
                 if attempt or self._process.poll() is not None:
                     raise

@@ -25,7 +25,7 @@ def exercise(page, host, online):
     button(page, '模型下载与管理').click()
     dialog = page.get_by_role('dialog', name='模型下载与管理')
     expect(dialog).to_be_visible()
-    for name in ('Qwen3-Embedding-0.6B', 'Qwen3-Embedding-4B', 'WeMM-Embedding-Omni-0.9B'):
+    for name in ('Qwen3-Embedding-0.6B', 'Qwen3-Embedding-4B', 'WeMM-Embedding-Omni-0.9B', 'EmbeddingGemma 2 740M'):
         expect(dialog.get_by_role('group', name=name)).to_be_visible()
     local = dialog.get_by_role('group', name='Qwen3-Embedding-0.6B')
     if online:

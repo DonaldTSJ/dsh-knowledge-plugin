@@ -12,6 +12,8 @@ models/
 *.db
 *.onnx
 *.gguf
+*.litertlm
+*.xnnpack_cache
 *.log
 .DS_Store
 Thumbs.db
@@ -23,11 +25,14 @@ Thumbs.db
 /tests/*
 !/tests/fixture.mjs
 !/tests/read_pool.test.mjs
+!/tests/warm_reader.test.mjs
+!/tests/warm_worker_test.py
 !/tests/smoke.py
 !/tests/chat_smoke.py
 !/tests/chat_ui.py
 !/tests/ui_smoke.py
 !/tests/models_smoke.py
+!/tests/gemma_smoke.py
 !/tests/portable_smoke.py
 !/tests/portable_test.py
 !/tests/setup_kb_test.py
@@ -35,3 +40,12 @@ Thumbs.db
 !/tests/model_install_ui.py
 !/tests/chat_reader_test.py
 !/tests/picture_text_test.py
+!/tests/materials_test.py
+!/tests/workflow_test.py
+!/tests/reader_test.py
+!/tests/workflow_ui.py
+!/tests/hs_ui.py
+!/tests/session_preset.test.mjs
+!/tests/auto_recall.test.mjs
+/desktop-hot.mjs
+!/tests/session_restore.py

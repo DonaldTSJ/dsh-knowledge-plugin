@@ -68,6 +68,30 @@ class Harness:
             shutil.copy2(src / file, dst / file)
         plugin = Path("node_modules/dsh-knowledge-plugin")
         shutil.copytree(src / plugin, dst / plugin, dirs_exist_ok=True)
+        # Reproduce the desktop registration order without copying daily settings or data.
+        manifest = json.loads((dst / 'package.json').read_text(encoding='utf8'))
+        # Optional side-by-side visual check. Only the release files of the test
+        # profile's theme are needed, never its node_modules or desktop settings.
+        if 'dsh-hs-theme' in manifest['dsh']['profile']['bundles']:
+            theme = Path('node_modules/dsh-hs-theme')
+            for name in ('package.json','index.js','client.js','cordis.patch.yml','assets'):
+                origin, target = src / theme / name, dst / theme / name
+                target.parent.mkdir(exist_ok=True,parents=True)
+                if origin.is_dir():
+                    shutil.copytree(origin,target,dirs_exist_ok=True)
+                else:
+                    shutil.copy2(origin,target)
+        companion = os.environ.get('DSH_KB_TEST_COMPANION', '')
+        if companion and (not re.fullmatch(r'[a-z0-9][a-z0-9._-]*', companion)
+                          or companion not in manifest['dsh']['profile']['bundles']):
+            raise ValueError('Expected the companion package in the isolated test profile')
+        self.with_companion = bool(companion)
+        if self.with_companion:
+            other = Path('node_modules') / companion
+            (dst / other).mkdir(exist_ok=True)
+            for file in ('package.json', 'cordis.patch.yml'):
+                shutil.copy2(src / other / file, dst / other / file)
+            shutil.copytree(src / other / 'lib', dst / other / 'lib', dirs_exist_ok=True)
         env = {**os.environ, "ELECTRON_RUN_AS_NODE": "1", "DSH_HOME": str(home)}
         for name in ("DSH_KB_WORKSPACE", "DSH_KB_PYTHON"):
             env.pop(name, None)

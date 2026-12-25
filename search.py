@@ -10,7 +10,7 @@ from importlib.util import find_spec
 
 QUERY_INSTRUCTION = "Given a search query, retrieve relevant passages that answer the query."
 LOCAL_DIMENSIONS = 1024
-LOCAL_KINDS = {'local': 1024, 'qwen4': 2560, 'wemm': 1024}
+LOCAL_KINDS = {'local': 1024, 'qwen4': 2560, 'wemm': 1024, 'gemma2': 768}
 GGUF_PATHS = {
     'qwen4': ['Qwen3-Embedding-4B-GGUF/Qwen3-Embedding-4B-Q4_K_M.gguf'],
     'wemm': ['WeMM-Embedding-Omni-0.9B-GGUF/language-Q6_K.gguf', 'WeMM-Embedding-Omni-0.9B-GGUF/mmproj.gguf'],
@@ -39,6 +39,13 @@ class LocalModel:
         self.empty_cache = None
         self.backend = None
         self.kind = None
+        self.gemma = None
+
+    def gemma_runtime(self):
+        if self.gemma is None:
+            from litert_runtime import Gemma
+            self.gemma = Gemma(self.path)
+        return self.gemma
 
     def onnx_available(self):
         return (all((self.path / name).is_file() for name in ('tokenizer.json', 'onnx/model_quantized.onnx'))
@@ -61,6 +68,8 @@ class LocalModel:
         return self.backend
 
     def close(self):
+        if self.gemma:
+            self.gemma.close()
         if self.backend:
             self.backend.close()
             self.backend = None
@@ -166,6 +175,8 @@ def embedding_identity(connection, model, provider):
         return None
     if provider['kind'] == 'local':
         return 'local:' + model.identity(connection)
+    if provider['kind'] == 'gemma2':
+        return model.gemma_runtime().check()
     if provider['kind'] in GGUF_PATHS:
         return model.gguf_identity(connection, provider['kind'])
     fields = [provider.get(key) for key in ('kind', 'baseUrl', 'model', 'dimensions')]
@@ -177,6 +188,8 @@ def encode_texts(model, provider, texts, query=False):
         return [None] * len(texts)
     if provider['kind'] == 'local':
         embeddings = [model.encode(f'Instruct: {QUERY_INSTRUCTION}\nQuery: {text}' if query else text) for text in texts]
+    elif provider['kind'] == 'gemma2':
+        embeddings = [normalize(v) for v in model.gemma_runtime().encode(texts, query)]
     elif provider['kind'] in GGUF_PATHS:
         embeddings = model.runtime(provider['kind'], texts).encode(texts, query=query) if texts else []
     else:
@@ -186,7 +199,7 @@ def encode_texts(model, provider, texts, query=False):
         for start in range(0, len(texts), 32):
             values = remote_embed(texts[start:start + 32], provider)
             embeddings.extend(normalize(value) for value in values)
-    dimensions = provider.get('dimensions')
+    dimensions = LOCAL_KINDS.get(provider['kind'], provider.get('dimensions'))
     if len(embeddings) != len(texts) or len({item.size for item in embeddings}) > 1:
         raise ValueError('The model returned an inconsistent embedding batch.')
     if dimensions is not None and any(item.size != dimensions for item in embeddings):
@@ -226,6 +239,10 @@ def chunk_pages(pages, settings, model):
                 end = next((index for index in range(end, low - 1, -1) if index in preferred), end)
             value = text[offsets[start][0]:offsets[end - 1][1]].strip()
             if value:
+                if text.startswith('【附件 '):
+                    title = text.partition('\n')[0]
+                    if len(title) <= 600 and not value.startswith(title):
+                        value = title + '\n' + value
                 chunks.append((page, value))
             if len(chunks) > MAX_CHUNKS:
                 raise ValueError(f'One source may contain at most {MAX_CHUNKS} chunks.')
@@ -271,6 +288,19 @@ def candidates(connection, library_id, query, maximum):
     return row_ids[:maximum]
 
 
+def exact_candidates(connection, library_id, query, maximum):
+    # Preserve punctuation and spaces in attachment titles and cell references.
+    if not 3 <= len(query) <= 160 or not re.search(r'\W', query):
+        return []
+    phrase = '"' + query.replace('"', '""') + '"'
+    return [r[0] for r in connection.execute('''
+        SELECT f.rowid FROM index_fts f JOIN chunks c ON c.id=f.rowid
+        JOIN sources s ON s.id=c.source_id
+        WHERE index_fts MATCH ? AND s.library_id=? AND s.status='completed'
+        ORDER BY bm25(index_fts), f.rowid LIMIT ?
+    ''', (phrase, library_id, maximum))]
+
+
 def vector_candidates(connection, library, model, query, limit, cache):
     embedding = library['settings']['embedding']
     identity = embedding_identity(connection, model, embedding)
@@ -309,7 +339,10 @@ def rank_chunks(connection, library, model, query, top_k, *, channels=('keyword'
                       if 'vector' in channels else [])
     ranked = {}
 
-    for ids in (keyword_ids, [item[1] for item in vector_results]):
+    exact = exact_candidates(connection, library['id'], query, limit) if 'keyword' in channels else []
+    if exact:
+        keyword_ids = list(dict.fromkeys(exact + keyword_ids))[:limit]
+    for ids in (keyword_ids, exact, [item[1] for item in vector_results]):
         for rank, row_id in enumerate(ids, start=1):
             ranked[row_id] = ranked.get(row_id, 0) + 0.5 / (60 + rank)
     ordered = sorted(ranked, key=lambda row_id: (-ranked[row_id], row_id))[:limit]

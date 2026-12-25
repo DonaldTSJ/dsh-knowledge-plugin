@@ -34,6 +34,34 @@ def send(host, session, text="", resume=False):
     return result
 
 
+def check_write_scope(host, workspace, alt):
+    session = "session-kb-test-write"
+    send(host, session)
+    host.rpc("chat_select", sessionId=session, libraryIds=["default", alt])
+    def invoke(tool, **args):
+        command = "WRITETEST " + json.dumps({"tool": tool, "args": args}, ensure_ascii=False)
+        requests = send(host, session, command)["requests"]
+        assert len(requests) == 2 and len(requests[-1]["toolResults"]) == 1, str(requests)[:450]
+        return requests[-1]["toolResults"][0]
+    local = workspace / "review.md"
+    local.write_text("初版演练", encoding="utf8")
+    def totals():
+        return [host.rpc("source_browse", libraryId=lib)["total"] for lib in ("default", alt)]
+    initial = totals()
+    assert "多个知识库" in invoke("kb_import", path=local.name)
+    assert "多个知识库" in invoke("kb_manage", action="add_note", name="测试", text="仅供演练")
+    assert "尚未绑定" in invoke("kb_manage", action="rename", libraryId="denied", name="测试")
+    assert "整库重建" in invoke("kb_manage", action="reindex", libraryId=alt)
+    assert totals() == initial
+    added = json.loads(invoke("kb_import", path=local.name, libraryId=alt))
+    assert added["sourceId"]
+    local.write_text("二版演练", encoding="utf8")
+    assert json.loads(invoke("kb_import", path=local.name, libraryId=alt))["skipped"]
+    assert totals() == [initial[0], initial[1]+1]
+    assert "初版演练" in host.rpc("source_view", libraryId=alt, sourceId=added["sourceId"])["text"]
+    print("DSH tool calls reject ambiguous and out-of-scope writes, require explicit all and preserve the first file.")
+
+
 def run(profile):
     with tempfile.TemporaryDirectory(prefix="dsh-kb-chat-") as tmp:
         patch = write_patch(Path(tmp))
@@ -47,7 +75,9 @@ def run(profile):
             host.rpc("chat_select", sessionId=session, libraryIds=["default"])
             sent = send(host, session, "白鹭设备的校验安排是什么？")
             assert "WJ982" in str(sent["requests"][0]["records"])
-            assert {"kb_read", "kb_search", "kb_list"} <= set(sent["requests"][0]["names"])
+            assert {"local_kb_read", "local_kb_search", "kb_list"} <= set(sent["requests"][0]["names"])
+            if host.with_companion:
+                assert {"kb_search", "kb_read"} <= set(sent["requests"][0]["names"])
             proof = host.rpc("chat_evidence", sessionId=session, turn=1)
             assert proof["results"][0]["sourceId"] == note["sourceId"] and proof["results"][0]["cited"]
             print("Real isolated DSH model request and citation verified.")
@@ -101,6 +131,25 @@ def run(profile):
             assert reference["source"]["usedHistory"] and packet["results"][0]["previousRef"] == "K1"
             assert "XY411" in packet["results"][0]["text"]
             print("Independent sessions, Agent ceiling, explicit off, inheritance and zero-hit verified.")
+            # Two answers both using K1 must still have distinct, session-scoped copy labels.
+            copied = "session-kb-test-copies"
+            send(host,copied)
+            host.rpc("chat_select",sessionId=copied,libraryIds=["default"])
+            send(host,copied,"白鹭设备校验")
+            first_ref = host.rpc("chat_evidence",sessionId=copied,turn=1)["results"][0]["copyRef"]
+            host.rpc("chat_select",sessionId=copied,libraryIds=[alt])
+            send(host,copied,"白鹭设备校验")
+            next_ref = host.rpc("chat_evidence",sessionId=copied,turn=2)["results"][0]["copyRef"]
+            assert first_ref != next_ref
+            host.rpc("chat_select",sessionId=copied,libraryIds=["default",alt])
+            original = send(host,copied,"请核对 " + first_ref)["requests"][0]["records"][0]
+            cited = json.loads(original["content"][0]["text"].split("\n")[-1])["results"][0]
+            assert cited["previousRef"]=="K1" and "WJ982" in cited["text"],cited
+            denied = send(host,another,"请核对 " + first_ref)["requests"][0]["records"][0]
+            invalid = json.loads(denied["content"][0]["text"].split("\n")[-1])
+            assert "无法" in str(invalid["warnings"]) and all("previousRef" not in item for item in invalid["results"])
+            print("Copied references remain pinned to their original session and answer.")
+            check_write_scope(host,Path(tmp),alt)
             with ThreadPoolExecutor(2) as pool:
                 first = pool.submit(send, host, session, "DELAY 第一问")
                 time.sleep(0.45)

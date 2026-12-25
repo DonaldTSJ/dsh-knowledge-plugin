@@ -19,7 +19,7 @@ import venv
 from zipfile import ZipFile
 
 
-# Pin upstream revisions as well as file hashes. The worker only uses these five files.
+# Pin upstream revisions as well as file hashes.
 MODELS = {
     'local': ('onnx-community/Qwen3-Embedding-0.6B-ONNX', 'c25a394dd583836952667c12f008335071b3f43d', {
         'tokenizer.json': (11_423_705, 'def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a'),
@@ -32,6 +32,9 @@ MODELS = {
         'language-Q6_K.gguf': (1_204_521_312, '08171cda2db1d6f0d1a52d22ca527ad6f7b17b7ce5becec771fe4de3dafa1b9b'),
         'mmproj.gguf': (204_986_688, '849e9e10dc96d2a71e71efcc0a54fc63d6926e9a11dde028e6dff126b5eda925'),
     }),
+    'gemma2': ('litert-community/embeddinggemma-2-740m-litert-lm', '8e39b14c46793eb93dbcda2aa21c6c7bf9779689', {
+        'embeddinggemma-2-740m.litertlm': (484_622_336, 'e7a8a2204b91e0f96e92960e84a09a89212e1633dcb7575a9bf3378b4df77f4c'),
+    }),
 }
 RUNTIMES = {
     'cpu': (25_741_203, '5d91f747a77f5418ba825ec7f6b7a51c31fdbada720a51ad6ba3c3982525fbef'),
@@ -39,8 +42,9 @@ RUNTIMES = {
 }
 
 
-MINIMUM = {'local': ('numpy', 'onnxruntime', 'tokenizers'), 'qwen4': ('numpy',), 'wemm': ('numpy', 'PIL')}
-MODULES = ('numpy', 'onnxruntime', 'tokenizers', 'charset_normalizer', 'openpyxl',
+MINIMUM = {'local': ('numpy', 'onnxruntime', 'tokenizers'), 'qwen4': ('numpy',), 'wemm': ('numpy', 'PIL'),
+           'gemma2': ('numpy', 'litert_lm')}
+MODULES = ('numpy', 'onnxruntime', 'tokenizers', 'charset_normalizer', 'olefile', 'openpyxl',
            'pypdf', 'pypdfium2', 'PIL', 'cv2', 'rapidocr_onnxruntime')
 VENV_PYTHON = 'Scripts/python.exe' if os.name == 'nt' else 'bin/python'
 OWNER = '.dsh-kb-managed'
@@ -98,7 +102,7 @@ def install_lock(workspace):
         yield
 
 
-def gguf_supported():
+def windows_x64():
     # On Python 3.11 a sanitized host environment can make platform.machine() empty.
     return sysconfig.get_platform() == 'win-amd64' and sys.maxsize > 2**32
 
@@ -122,17 +126,18 @@ def runtime_present(root, mode):
 
 def available_modules(workspace, external):
     """Inspect the same interpreter the worker would use, without importing heavy libraries."""
+    probes = (*MODULES, 'litert_lm')
     folder = workspace / '.venv'
     interpreter = folder / VENV_PYTHON
     if external or not interpreter.is_file():
-        return {name for name in MODULES if find_spec(name) is not None}
+        return {name for name in probes if find_spec(name) is not None}
     if not (folder / 'pyvenv.cfg').is_file():
         return set()
     probe = ('import sys, importlib.util as u; '
              'print(" ".join(n for n in sys.argv[1:] if u.find_spec(n) is not None)) '
              'if sys.prefix != sys.base_prefix and sys.version_info >= (3, 11) else None')
     try:
-        result = subprocess.run([str(interpreter), '-I', '-B', '-c', probe, *MODULES],
+        result = subprocess.run([str(interpreter), '-I', '-B', '-c', probe, *probes],
                                 capture_output=True, timeout=5, check=True)
         return set(result.stdout.decode('ascii', errors='ignore').split())
     except (OSError, subprocess.SubprocessError):
@@ -154,17 +159,18 @@ def inventory(workspace, model_path, external):
                 if path.exists():
                     reason = f'{path.name} 大小不符，请移开原件后再下载。'
         missing = sorted(set(MINIMUM[kind]) - available)
-        ready = kind == 'local' or cpu or (vulkan and os.environ.get('DSH_KB_CPU_ONLY') != '1')
+        ready = kind in ('local', 'gemma2') or cpu or (vulkan and os.environ.get('DSH_KB_CPU_ONLY') != '1')
         supported = True
-        if kind != 'local' and not gguf_supported():
-            supported, reason = False, '当前 GGUF 运行时仅支持 Windows x64。'
+        if kind != 'local' and not windows_x64():
+            runtime_name = 'LiteRT-LM' if kind == 'gemma2' else 'GGUF'
+            supported, reason = False, f'当前 {runtime_name} 运行时仅支持 Windows x64。'
         elif external and missing:
             supported, reason = False, '自定义 Python 缺少 ' + '、'.join(missing) + '，请先安装依赖。'
         # The fast inventory never hashes weights and never asserts verified integrity.
         result.append(dict(kind=kind, size=total, remaining=remaining, supported=supported,
                            installed=supported and remaining == 0 and not missing and ready,
                            reason=reason, depsReady=not missing, runtimeReady=ready,
-                           vulkanReady=kind != 'local' and vulkan, verified=False))
+                           vulkanReady=kind in ('qwen4', 'wemm') and vulkan, verified=False))
     return {'models': result}
 
 
@@ -294,11 +300,12 @@ def dependencies(workspace, check, external, selected, progress):
     if not check and (managed or not progress.events):
         progress.report('正在通过 PyPI 准备依赖，请稍候…')
         requirements = Path(__file__).resolve().with_name('requirements.txt')
+        extra = ['litert-lm-api==0.20.1'] if 'gemma2' in selected else []
         dependency_command(command, ['-m', 'pip', '--isolated', '--require-virtualenv', '--disable-pip-version-check',
-                           'install', '--only-binary=:all:', '-r', str(requirements)], progress,
+                           'install', '--only-binary=:all:', '-r', str(requirements), *extra], progress,
                            '依赖安装失败，请检查 PyPI 网络、磁盘空间和 Python 版本后重试。')
     # A pre-existing environment may belong to another application. The UI only inspects it.
-    modules = required if progress.events and (check or not managed) else MODULES
+    modules = required if progress.events and (check or not managed) else sorted(set(MODULES).union(required))
     dependency_command(command, ['-c', 'import ' + ', '.join(modules)], progress,
                        '工作区 .venv 无法加载所需依赖，请检查该虚拟环境或指定其他 Python。')
     progress.report('已检查 Python 依赖。')
@@ -308,8 +315,10 @@ def prepare(args, workspace, model_path, selected, progress):
     base = model_path.parent
     gguf = selected & {'qwen4', 'wemm'}
     modes = []
+    if 'gemma2' in selected and not windows_x64():
+        raise InstallError('当前 LiteRT-LM 运行时仅支持 Windows x64。')
     if gguf:
-        if not gguf_supported():
+        if not windows_x64():
             raise InstallError('当前 GGUF 运行时仅适用于 Windows x64。可使用 --models local 或 none。')
         if not args.events or not args.check or (base / 'runtime/llama-b13171/cpu').exists():
             modes.append('cpu')
@@ -398,7 +407,7 @@ def main():
                         help='知识库工作区，默认 DSH_KB_WORKSPACE 或 DSH_HOME/knowledge')
     parser.add_argument('--model-path', type=Path, help='实际 ONNX 模型目录，GGUF 与它同级')
     parser.add_argument('--models', nargs='+', choices=[*MODELS, 'qwen06', 'all', 'none'], default=['local'],
-                        help='默认 local（Qwen 0.6B），qwen4 和 wemm 限 Windows x64')
+                        help='默认 local（Qwen 0.6B），gemma2、qwen4 和 wemm 限 Windows x64')
     parser.add_argument('--vulkan', action='store_true', help='同时准备 GGUF Vulkan 运行时')
     parser.add_argument('--check', action='store_true', help='只检查，不联网、不安装')
     parser.add_argument('--skip-deps', action='store_true', help='跳过虚拟环境和 Python 依赖的安装与检查')

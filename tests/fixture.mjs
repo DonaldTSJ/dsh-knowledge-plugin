@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto'
 
 export const name = 'kb-isolated-test'
-export const inject = ['llm', 'agents', 'sessions', 'webServer', 'connection']
+export const inject = ['llm', 'agents', 'sessions', 'webServer']
 
 export function apply(ctx) {
   const captures = new Map()
@@ -27,11 +27,13 @@ export function apply(ctx) {
       })
     }
     if (text.startsWith('DELAY') && !tools.length) await new Promise(resolve => setTimeout(resolve, 1800))
-    if (text.startsWith('TOOLS') && rows.length && tools.length < 2) {
+    if ((text.startsWith('TOOLS') && rows.length && tools.length < 2) ||
+        (text.startsWith('WRITETEST ') && !tools.length)) {
       const row = rows[0]
-      const args = tools.length === 0 ? { query: '白鹭设备', libraryId: row.libraryId }
+      const write = text.startsWith('WRITETEST ') ? JSON.parse(text.slice(10)) : null
+      const args = write ? write.args : tools.length === 0 ? { query: '白鹭设备', libraryId: row.libraryId }
         : { libraryId: row.libraryId, sourceId: row.sourceId, pattern: '校验' }
-      const block = { type: 'tool-call', id: randomUUID(), name: tools.length ? 'kb_read' : 'kb_search',
+      const block = { type: 'tool-call', id: randomUUID(), name: write ? write.tool : tools.length ? 'local_kb_read' : 'local_kb_search',
         arguments: JSON.stringify(args) }
       yield { type: 'block-start', index: 0, blockType: 'tool-call' }
       yield { type: 'tool-call-delta', index: 0, id: block.id, name: block.name, argumentsDelta: block.arguments }
@@ -40,6 +42,12 @@ export function apply(ctx) {
       return
     }
     let reply = rows.length ? '演练回答 [K1]' : '演练回答（没有依据）'
+    if (text.startsWith('MANY')) {
+      const key = n => rows[n - 1] ? '[' + rows[n - 1].ref + ']' : '(missing)'
+      reply = '第一步，按交接记录核对编号。' + key(9) + key(1) + key(14) +
+        '\n\n第二步，逐项检查资料来源。' + key(3) + key(4) + key(5) +
+        '\n\n最后，请复核变更记录后归档。' + key(6) + key(7) + key(43) + key(9)
+    }
     if (text.startsWith('UNKNOWN')) reply += ' [K999]'
     for (const tool of tools) {
       try {
@@ -63,8 +71,9 @@ export function apply(ctx) {
   })
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix', path: '/kb-local-test',
-    async handler(req, res) {
-      if (req.method !== 'POST' || ctx.connection.requestRejection({ headers: req.headers })) {
+    auth: 'required',
+    async handler(req, res, peer) {
+      if (req.method !== 'POST' || peer?.principal?.kind !== 'owner' || peer.signal?.aborted) {
         res.writeHead(403).end()
         return
       }

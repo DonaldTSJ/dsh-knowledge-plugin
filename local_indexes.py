@@ -3,7 +3,7 @@
 from pathlib import PurePosixPath
 import time
 
-from picture_index import PICTURE_FILES, fill_text, picture_batch, text_status, write_scan
+from picture_index import SCAN_VERSION, PICTURE_FILES, fill_text, picture_batch, text_status, write_scan
 from search import LOCAL_KINDS, embedding_identity, encode_texts
 
 SCHEMA = """
@@ -40,10 +40,11 @@ def text_gaps(db, library_id, identity, size, *, batch=False):
 
 
 def image_gaps(db, library_id, identity):
-    rows = db.execute("""SELECT s.id,s.digest,s.path,a.source_id FROM sources s
+    rows = db.execute("""SELECT s.id,s.digest,s.path,v.source_id FROM sources s
         LEFT JOIN image_scans a ON a.source_id=s.id AND a.model_key=?
+        LEFT JOIN scan_versions v ON v.source_id=a.source_id AND v.revision=?
         WHERE s.library_id=? AND s.status='completed' AND s.kind='file'
-        AND s.digest IS NOT NULL ORDER BY s.position,s.id""", (identity, library_id))
+        AND s.digest IS NOT NULL ORDER BY s.position,s.id""", (identity, SCAN_VERSION, library_id))
     return [(sid, digest, PurePosixPath(path).suffix.lower(), scanned is not None)
             for sid, digest, path, scanned in rows if PurePosixPath(path).suffix.lower() in PICTURE_FILES]
 
@@ -57,7 +58,10 @@ def status(db, library_id, kind, identity):
     scans = image_gaps(db, library_id, identity) if kind == 'wemm' else []
     done = sum(scanned for *_, scanned in scans)
     pictures = placements = skipped = 0
-    if done:
+    staged = 0
+    if scans:
+        staged = db.execute('''SELECT COUNT(*) FROM picture_pending p JOIN sources s ON s.id=p.source_id
+                               WHERE s.library_id=? AND p.model_key=?''',(library_id, identity)).fetchone()[0]
         pictures, placements = db.execute("""SELECT COUNT(DISTINCT p.digest),COUNT(*) FROM pictures p
             JOIN image_scans a USING(source_id) JOIN sources s ON s.id=p.source_id
             WHERE s.library_id=? AND s.status='completed' AND a.model_key=?""",
@@ -69,7 +73,7 @@ def status(db, library_id, kind, identity):
     if ocr:
         ocr['ocrPending'] = placements - ocr['ocrScanned']
     return {**ocr, 'kind': kind, 'dimensions': LOCAL_KINDS[kind], 'chunks': count, 'embedded': count - missing,
-            'scanTotal': len(scans), 'scanned': done, 'pictures': pictures, 'placements': placements,
+            'staged': staged, 'scanTotal': len(scans), 'scanned': done, 'pictures': pictures, 'placements': placements,
             'skipped': skipped, 'active': active, 'ready': not (active or missing or done < len(scans))}
 
 
@@ -111,7 +115,7 @@ def prepare(store, library, kind, *, build=False, seconds=15):
     deadline = time.monotonic() + seconds
     if info['chunks'] != info['embedded']:
         rows = text_gaps(db, library_id, identity, LOCAL_KINDS[kind] * 4, batch=True).fetchall()
-        step = 4 if kind == 'local' else 16
+        step = 4 if kind in ('local', 'gemma2', 'wemm') else 16
         for start in range(0, len(rows), step):
             part = rows[start:start+step]
             texts = list(dict.fromkeys(row[1] for row in part))
@@ -128,7 +132,9 @@ def prepare(store, library, kind, *, build=False, seconds=15):
             if not row:
                 continue
             batch = picture_batch(db, model, identity, row[0], ext,
-                                  ocr_seconds=max(0, deadline-time.monotonic()))
+                                  ocr_seconds=max(0, deadline-time.monotonic()), source_id=sid, deadline=deadline)
+            if batch is None:
+                break
             with db:
                 db.execute('BEGIN IMMEDIATE')
                 if db.execute("""SELECT 1 FROM sources WHERE id=? AND digest=? AND library_id=?

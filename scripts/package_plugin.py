@@ -14,9 +14,18 @@ ROOT = Path(__file__).resolve().parents[1]
 def main():
     manifest = json.loads((ROOT / 'package.json').read_text(encoding='utf-8'))
     files = {'package.json', *manifest['files']}
-    if any(Path(name).name != name or not name.endswith(('.js', '.py', '.md', '.yml', '.txt', '.json'))
-           or not (ROOT / name).is_file() or (ROOT / name).is_symlink() for name in files):
+    icon = manifest['icon'].removeprefix('./')
+    if (icon not in files or Path(icon).parent != Path('assets')
+            or (ROOT / 'assets').resolve() != ROOT / 'assets'):
+        raise SystemExit('Invalid plugin icon')
+    if any(not (ROOT / name).is_file() or (ROOT / name).is_symlink() for name in files):
         raise SystemExit('Invalid release file list')
+    if any(Path(name).name != name or not name.endswith(('.js', '.py', '.md', '.yml', '.txt', '.json'))
+           for name in files - {icon}):
+        raise SystemExit('Invalid release file list')
+    revision = hashlib.sha256((ROOT / icon).read_bytes()).hexdigest()[:12]
+    if icon != f'assets/knowledge-book.{revision}.svg':
+        raise SystemExit('Plugin icon filename does not match its content')
     if manifest['dsh']['bundle']['patch'].removeprefix('./') not in files:
         raise SystemExit('Missing DSH bundle entry')
     for name in sorted(files):

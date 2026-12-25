@@ -45,7 +45,7 @@ class SetupTest(unittest.TestCase):
 
     def test_inventory_read_only_external_python(self):
         rows = self.process('--inventory', '--external-python')[0]['models']
-        self.assertEqual([row['kind'] for row in rows], ['local', 'qwen4', 'wemm'])
+        self.assertEqual([row['kind'] for row in rows], ['local', 'qwen4', 'wemm', 'gemma2'])
         for row in rows:
             self.assertEqual(row['size'], row['remaining'])
             self.assertFalse(row['installed'] or row['verified'] or row['supported'] or row['depsReady'])

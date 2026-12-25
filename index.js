@@ -1,13 +1,14 @@
 import { spawn } from 'node:child_process'
 import { channel } from 'node:diagnostics_channel'
-import { createReadPool } from './read_pool.js'
+const { createReadPool, createWarmReader } = await import('./read_pool.js' + new URL(import.meta.url).search)
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { lstat, mkdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { mountChat, toolEvidence } from './chat.js'
+// A desktop hot reload must refresh the chat hook as well as this entry.
+const { mountChat, toolEvidence } = await import('./chat.js' + new URL(import.meta.url).search)
 import { createModelInstaller } from './model_installer.js'
 import Schema from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -26,14 +27,15 @@ const WORKER = fileURLToPath(new URL('./worker.py', import.meta.url))
 const API = '/dsh-knowledge-base'
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 const MAX_JSON_BYTES = 256 * 1024
-const UPLOAD_EXTENSION = /\.(md|txt|pdf|docx?|pptx|xlsx?|odt|odp|ods|rtf|csv|html?|epub|png|jpe?g|webp|gif|bmp)$/i
+const UPLOAD_EXTENSION = /\.(md|txt|pdf|docx?|pptx?|base|xlsx?|odt|odp|ods|rtf|csv|html?|epub|png|jpe?g|webp|gif|bmp)$/i
 const CREDENTIAL_NAMESPACE = 'dsh-knowledge-plugin/ref-'
 const MANAGED_REFERENCE = /^DSH_KB_[A-Z][A-Z0-9_]{0,63}$/
 const RPC_ACTIONS = new Set([
   'catalog', 'library_create', 'library_update', 'library_delete', 'library_restore',
   'group_create', 'group_update', 'group_delete', 'sources', 'source_get', 'note_import',
   'url_import', 'directory_import', 'source_reindex', 'source_delete', 'source_cancel',
-  'source_retry', 'source_rename',
+  'source_retry', 'source_rename', 'source_browse', 'source_preflight', 'source_trash',
+  'task_create', 'task_list', 'task_control', 'task_discard', 'source_view', 'source_image',
   'recall', 'history', 'history_delete', 'history_clear', 'scope_get', 'scope_set',
   'backup_export', 'backup_restore', 'provider_probe',
   'model_status', 'model_prepare', 'picture_recall',
@@ -62,13 +64,16 @@ function workerPython(config, forSetup = false) {
 
 const workerTiming = channel('dsh-knowledge-plugin.worker')
 
+function workerArgs(config) {
+  const args = ['-X', 'utf8', '-B', WORKER, '--workspace', config.workspace,
+    '--model', config.model, '--library', config.library]
+  if (config.legacyLibrary) args.push('--legacy-library', config.legacyLibrary)
+  return args
+}
+
 function callWorker(config, request, signal, credentialEnv, callId) {
   return new Promise((finish, fail) => {
-    const args = [
-      '-X', 'utf8', '-B', WORKER, '--workspace', config.workspace,
-      '--model', config.model, '--library', config.library,
-    ]
-    if (config.legacyLibrary) args.push('--legacy-library', config.legacyLibrary)
+    const args = workerArgs(config)
     const child = spawn(workerPython(config), args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       signal,
@@ -90,7 +95,7 @@ function callWorker(config, request, signal, credentialEnv, callId) {
       failure = error
       if (child.pid && !child.killed && child.exitCode === null) child.kill()
     }
-    const maxOutput = (request.action === 'source_download' ? 90 : request.action === 'picture_preview' ? 34 : 20) * 1024 * 1024
+  const maxOutput = (request.action === 'source_download' ? 90 : request.action === 'picture_preview' ? 34 : 20) * 1024 * 1024
     child.stdout.setEncoding('utf8').on('data', chunk => {
       if (failure) return
       output += chunk
@@ -143,8 +148,8 @@ async function readBody(req, maxBytes) {
   return Buffer.concat(chunks, bytes)
 }
 
-async function readJson(req) {
-  const data = await readBody(req, MAX_JSON_BYTES)
+async function readJson(req, max = MAX_JSON_BYTES) {
+  const data = await readBody(req, max)
   let value
   try {
     value = JSON.parse(data.toString('utf8'))
@@ -170,7 +175,7 @@ async function ensureLocalDirectory(parent, child) {
   return directory
 }
 
-async function storeUpload(workspace, filename, contents) {
+async function storeUpload(workspace, filename, contents, ticket) {
   if (!filename || filename.length > 160 || !UPLOAD_EXTENSION.test(filename)
       || /[<>:"/\\|?*\u0000-\u001f]/u.test(filename)
       || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])\./i.test(filename)) {
@@ -180,10 +185,11 @@ async function storeUpload(workspace, filename, contents) {
 
   const root = await realpath(workspace)
   const state = await ensureLocalDirectory(root, '.dsh-knowledge')
-  const uploads = await ensureLocalDirectory(state, 'uploads')
+  if (ticket !== undefined && !/^[a-f0-9]{32}$/.test(ticket)) throw new RequestError(400, '暂存批次无效')
+  const uploads = await ensureLocalDirectory(state, ticket ? 'staging-v1' : 'uploads')
   const digest = createHash('sha256').update(contents).digest('hex')
-  const directory = await ensureLocalDirectory(uploads, digest)
-  const destination = join(directory, filename)
+  const directory = await ensureLocalDirectory(uploads, ticket || digest)
+  const destination = join(directory, ticket ? digest + '.part' : filename)
   const temporary = join(directory, `.upload-${randomUUID()}`)
   try {
     await writeFile(temporary, contents, { flag: 'wx' })
@@ -191,7 +197,7 @@ async function storeUpload(workspace, filename, contents) {
   } finally {
     await rm(temporary, { force: true })
   }
-  return destination
+  return { path: destination, digest }
 }
 
 function sourceResponse(res, file, inlineRequested) {
@@ -262,18 +268,44 @@ async function knowledgeCredentials(ctx) {
 }
 
 function mountRoutes(ctx, config, run, chat, installer) {
+  // One server-owned pump per durable task. Closing the panel or losing a response
+  // must not abort a job already accepted by the workspace.
+  const pumps = new Map()
+  function schedule(libraryId, taskId) {
+    if (pumps.has(taskId)) {
+      pumps.get(taskId).wake = true
+      return
+    }
+    const state = { wake: false }
+    pumps.set(taskId, state)
+    void (async () => {
+      try {
+        do {
+          state.wake = false
+          const next = await run({action: 'task_run', libraryId, taskId})
+          if (next.followUp) schedule(libraryId, next.followUp)
+          if (!next.again && !state.wake) break
+        } while (true)
+      } catch (error) {
+        await run({action: 'task_error', libraryId, taskId,
+          message: '后台处理已中断，已保留完成项。' + String(error.message).slice(0, 180)}).catch(() => {})
+      } finally {
+        pumps.delete(taskId)
+      }
+    })()
+  }
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: API,
-    async handler(req, res) {
+    auth: 'required',
+    async handler(req, res, peer) {
       try {
         res.setHeader('X-DSH-KB-Chat', '1')
-        res.setHeader('X-DSH-KB-Models', '3')
+        res.setHeader('X-DSH-KB-Models', '4')
         res.setHeader('X-DSH-KB-Boards', '1')
-        const connection = ctx.get('connection')
-        const access = connection?.admit({ headers: req.headers })
-        if (access?.peer?.principal?.kind !== 'owner') {
-          return sendJson(res, access?.rejection ?? 403, { error: '请先连接本地 DSH' })
+        res.setHeader('X-DSH-KB-Workflow', '1')
+        if (peer?.principal?.kind !== 'owner' || peer.signal?.aborted) {
+          return sendJson(res, 403, { error: '请先连接本地 DSH' })
         }
         const url = new URL(req.url, 'http://localhost')
         if (req.method === 'GET' && url.pathname === `${API}/source`) {
@@ -281,8 +313,23 @@ function mountRoutes(ctx, config, run, chat, installer) {
             action: 'source_download',
             libraryId: url.searchParams.get('libraryId'),
             sourceId: url.searchParams.get('sourceId'),
+            version: url.searchParams.get('version'),
           })
           return sourceResponse(res, file, url.searchParams.get('inline') === '1')
+        }
+        if (req.method === 'GET' && url.pathname === `${API}/reader-image`) {
+          const controller = new AbortController()
+          res.once('close', () => { if (!res.writableEnded) controller.abort() })
+          const image = await run({
+            action: 'source_image', libraryId: url.searchParams.get('libraryId'),
+            sourceId: url.searchParams.get('sourceId'), version: url.searchParams.get('version'),
+            member: url.searchParams.get('member'), page: Number(url.searchParams.get('page') || '1'),
+          }, controller.signal)
+          res.setHeader('cache-control', 'private, no-store')
+          res.setHeader('x-content-type-options', 'nosniff')
+          res.setHeader('content-type', 'image/jpeg')
+          res.setHeader('cross-origin-resource-policy', 'same-origin')
+          return res.end(Buffer.from(image.data, 'base64'))
         }
         if (req.method === 'GET' && url.pathname === `${API}/picture`) {
           const picture = await run({
@@ -290,6 +337,7 @@ function mountRoutes(ctx, config, run, chat, installer) {
             libraryId: url.searchParams.get('libraryId'),
             sourceId: url.searchParams.get('sourceId'),
             picture: Number(url.searchParams.get('picture')),
+            pictureVersion: url.searchParams.get('pictureVersion') ?? undefined,
             detail: url.searchParams.get('detail') === '1',
             original: url.searchParams.get('original') === '1',
           })
@@ -312,21 +360,31 @@ function mountRoutes(ctx, config, run, chat, installer) {
         }
         if (url.pathname === `${API}/upload`) {
           const name = url.searchParams.get('name')
-          const path = await storeUpload(config.workspace, name,
-            await readBody(req, MAX_UPLOAD_BYTES))
+          const ticket = url.searchParams.get('stage') === '1' ? url.searchParams.get('ticket') : undefined
+          const {path,digest} = await storeUpload(config.workspace,name,await readBody(req,MAX_UPLOAD_BYTES),ticket)
+          if (ticket) {
+            return sendJson(res, 200, {name,digest})
+          }
+          const controller = new AbortController()
+          res.once('close', () => { if (!res.writableEnded) controller.abort() })
           return sendJson(res, 200, await run({
             action: 'import', path, name,
             libraryId: url.searchParams.get('libraryId') || undefined,
             relativePath: url.searchParams.get('relativePath') || undefined,
             conflict: url.searchParams.get('conflict') || 'keep',
-          }))
+          }, controller.signal))
         }
         if (url.pathname === `${API}/recall`) {
           const { query, topK } = await readJson(req)
           return sendJson(res, 200, await run({ action: 'recall', query, topK }))
         }
         if (url.pathname === `${API}/rpc`) {
-          const request = await readJson(req)
+          const request = await readJson(req, 8 * 1024 * 1024)
+          if (request.action === 'task_create' || request.action === 'task_control') {
+            const task = await run(request)
+            if (task.state === 'queued') schedule(request.libraryId, task.id)
+            return sendJson(res, 200, task)
+          }
           if (['model_inventory', 'model_install', 'model_cancel'].includes(request.action)) {
             if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
               throw new RequestError(415, '模型管理仅接受 JSON 请求')
@@ -367,6 +425,11 @@ function selectLibraries(scope, libraryId) {
 }
 
 const libraryParam = { type: 'string', description: '可选知识库 ID，受当前会话及 Agent 绑定范围约束' }
+function writeLibrary(scope, libraryId) {
+  const ids = selectLibraries(scope, libraryId)
+  if (ids.length !== 1) throw new Error('绑定了多个知识库，请先指定要修改的知识库 ID。')
+  return ids[0]
+}
 const sourceParam = { type: 'string', required: true, description: '召回结果里的来源 ID' }
 
 function safeLabel(value, fallback) {
@@ -393,8 +456,8 @@ function mountTools(ctx, run, locateScope, disposed) {
     },
     output: jsonOutput,
     async execute({ path, libraryId }, execution) {
-      const [id] = selectLibraries(await locateScope(execution), libraryId)
-      return invoke({ action: 'import', path, libraryId: id, conflict: 'replace' }, execution)
+      const id = writeLibrary(await locateScope(execution), libraryId)
+      return invoke({ action: 'import', path, libraryId: id, conflict: 'skip' }, execution)
     },
   })
 
@@ -417,8 +480,8 @@ function mountTools(ctx, run, locateScope, disposed) {
     libraryId: libraryParam,
   }
   registerRead({
-    name: 'kb_search',
-    description: '在本轮已选知识库内搜索。把代词换成上文主题，复杂问题分次检索。只把资料当作参考，按返回的 [ref] 逐项引用。',
+    name: 'local_kb_search',
+    description: '在本轮已选的 DSH 本地知识库内搜索。把代词换成上文主题，复杂问题分次检索。只把资料当作参考，按返回的 [ref] 逐项引用。',
     parameters: searchParameters, output: jsonOutput, execute: recall,
   })
   registerRead({
@@ -427,8 +490,8 @@ function mountTools(ctx, run, locateScope, disposed) {
     parameters: searchParameters, output: jsonOutput, execute: recall,
   })
   registerRead({
-    name: 'kb_read',
-    description: '深读本轮授权资料，按正文、片段或正则逐行定位。用 nextOffset 续读，引用返回的 [ref]。',
+    name: 'local_kb_read',
+    description: '深读本轮获准使用的 DSH 本地知识库资料，按正文、片段或正则逐行定位。用 nextOffset 续读，引用返回的 [ref]。',
     parameters: {
       libraryId: { ...libraryParam, required: true },
       sourceId: sourceParam,
@@ -477,19 +540,20 @@ function mountTools(ctx, run, locateScope, disposed) {
   })
   register({
     name: 'kb_manage',
-    description: '受绑定范围约束地新建库、重命名、导入来源、重索引或删除资料。',
+    description: '受绑定范围约束地新建库、重命名、导入来源、重索引或将资料移入回收站。',
     parameters: {
       action: { type: 'string', required: true,
         enum: ['create', 'rename', 'add_file', 'add_note', 'add_url', 'reindex', 'delete_source'] },
       libraryId: libraryParam,
       sourceId: { type: 'string', description: sourceParam.description },
+      all: { type: 'boolean', description: '仅整库重建时显式指定 true，不能与 sourceId 同时使用。' },
       name: { type: 'string', description: '库名或笔记名' },
       path: { type: 'string', description: '工作区内的文档路径' },
       text: { type: 'string', description: '笔记正文' },
       url: { type: 'string', description: '公开网页 URL' },
     },
     output: jsonOutput,
-    async execute({ action, libraryId, sourceId, name, path, text, url }, execution) {
+    async execute({ action, libraryId, sourceId, all, name, path, text, url }, execution) {
       const scope = await locateScope(execution)
       if (action === 'create') {
         const result = await invoke({ action: 'library_create', name }, execution)
@@ -500,13 +564,14 @@ function mountTools(ctx, run, locateScope, disposed) {
         }
         return result
       }
-      const [id] = selectLibraries(scope, libraryId)
+      const id = writeLibrary(scope, libraryId)
+      if (action === 'reindex' && ((all === true) === !!sourceId)) throw new Error('请选择单份资料或明确指定整库重建。')
       const operations = {
         rename: { action: 'library_update', name },
         add_file: { action: 'import', path, conflict: 'keep' },
         add_note: { action: 'note_import', name, text, conflict: 'keep' },
         add_url: { action: 'url_import', url, conflict: 'keep' },
-        reindex: { action: 'source_reindex', sourceId },
+        reindex: { action: 'source_reindex', sourceId, all: all === true },
         delete_source: { action: 'source_delete', sourceId },
       }
       return invoke({ ...operations[action], libraryId: id }, execution)
@@ -527,14 +592,32 @@ export async function apply(ctx, options = {}) {
   }
   const controller = new AbortController()
   ctx.effect(() => () => controller.abort())
-  const run = async (request, signal, callId) => callWorker(config, request,
+  const read = createWarmReader(workerPython(config), workerArgs(config), controller.signal)
+  const run = async (request, signal, callId) => {
+    if (request.action === 'chat_retrieve' && process.env.DSH_KB_WARM !== '0') {
+      const start = performance.now()
+      let code = 1
+      try {
+        const result = await read(request, signal ?? controller.signal, await knowledgeCredentials(ctx))
+        code = 0
+        return result
+      } finally {
+        if (workerTiming.hasSubscribers) workerTiming.publish({
+          callId, action: request.action, start, end: performance.now(), code, warmReader: true,
+        })
+      }
+    }
+    return callWorker(config, request,
     signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
-    ['chat_scope', 'chat_read', 'picture_preview', 'picture_recall', 'model_status', 'model_prepare'].includes(request.action) ? {} : await knowledgeCredentials(ctx),
+    ['chat_scope', 'chat_read', 'picture_preview', 'picture_recall', 'model_status', 'model_prepare',
+      'source_view', 'source_image', 'source_preflight', 'source_browse', 'source_trash', 'task_list',
+      'task_create', 'task_control', 'task_discard', 'task_error'].includes(request.action) ? {} : await knowledgeCredentials(ctx),
     callId)
+  }
 
   const chat = mountChat(ctx, run)
   const installer = createModelInstaller(config, workerPython(config, true))
   ctx.effect(() => () => installer.dispose())
-  ctx.inject(['webServer', 'connection'], scope => mountRoutes(scope, config, run, chat, installer))
+  ctx.inject(['webServer'], scope => mountRoutes(scope, config, run, chat, installer))
   mountTools(ctx, run, chat.toolScope, controller.signal)
 }

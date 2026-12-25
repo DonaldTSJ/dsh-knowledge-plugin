@@ -15,6 +15,8 @@ from uuid import uuid4
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 import local_indexes
+import source_ops
+import kb_tasks
 import picture_index
 from picture_text import label_for
 from search import LOCAL_KINDS, LocalModel, chunk_pages, embedding_identity, encode_texts, library_matches
@@ -77,7 +79,7 @@ MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_TEXT_CHARS = 2_000_000
 MAX_BACKUP_BYTES = 2 * 1024 * 1024 * 1024
 FILE_TYPES = {
-    '.pdf', '.docx', '.doc', '.pptx', '.xlsx', '.xls', '.odt', '.odp', '.ods',
+    '.pdf', '.docx', '.doc', '.ppt', '.pptx', '.base', '.xlsx', '.xls', '.odt', '.odp', '.ods',
     *picture_index.RASTERS, '.rtf', '.md', '.markdown', '.txt', '.csv', '.html', '.htm', '.epub',
 }
 PROCESSORS = {'none', 'local-doc', 'open-mineru', 'paddleocr-vl', 'mineru', 'doc2x', 'mistral-ocr'}
@@ -202,6 +204,7 @@ def settings_with(values, previous=DEFAULT_SETTINGS):
 
 def source_output(row):
     return {
+        'version': source_ops.version(row),
         'id': row['id'], 'sourceId': row['id'], 'libraryId': row['library_id'],
         'name': row['name'], 'path': row['path'], 'kind': row['kind'],
         'status': row['status'], 'error': row['error'], 'position': row['position'],
@@ -233,7 +236,7 @@ class LibraryStore:
         return {**DEFAULT_SETTINGS, 'embedding': {'kind': 'none'}}
 
     def initialize(self, legacy=None):
-        self.db.executescript(SCHEMA + local_indexes.SCHEMA + picture_index.SCHEMA)
+        self.db.executescript(SCHEMA + local_indexes.SCHEMA + picture_index.SCHEMA + source_ops.SCHEMA + kb_tasks.SCHEMA)
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             columns = {row[1] for row in self.db.execute('PRAGMA table_info(sources)')}
@@ -252,8 +255,12 @@ class LibraryStore:
             now = time.time()
             abandoned = [(now, row[0]) for row in active
                          if now - row[2] > 15 * 60 or not process_exists(row[1])]
-            self.db.executemany("""UPDATE sources SET status='failed',error='处理任务已中断，可以重新索引。',
+            self.db.executemany("""UPDATE sources SET status=CASE WHEN settings_key IS NULL THEN 'failed' ELSE 'completed' END,
+                error=CASE WHEN settings_key IS NULL THEN '处理任务已中断，可以重新索引。' ELSE '更新中断，已保留原索引。' END,
                 job_token=NULL,job_pid=NULL,updated=? WHERE id=?""", abandoned)
+            for _,identifier in abandoned:
+                kb_tasks.remember_failure(self.db,identifier)
+            kb_tasks.recover(self.db, process_exists)
 
     def workspace_path(self, value, label='文件路径'):
         value = text_input(value, label, 32_768)
@@ -290,7 +297,8 @@ class LibraryStore:
         return digest
 
     def garbage_collect(self):
-        self.db.execute('DELETE FROM blobs WHERE digest NOT IN (SELECT digest FROM sources WHERE digest IS NOT NULL)')
+        self.db.execute('''DELETE FROM blobs WHERE digest NOT IN (SELECT digest FROM sources WHERE digest IS NOT NULL
+            UNION SELECT digest FROM recycled WHERE digest IS NOT NULL)''')
 
     def migrate_legacy(self, path):
         with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as previous:
@@ -342,7 +350,9 @@ class LibraryStore:
         return library_output(row)
 
     def catalog(self, request):
+        kb_tasks.expire_abandoned_stages(self)
         return {
+            'readerVersion': 1,
             'defaultEmbedding': self.new_settings()['embedding']['kind'],
             'libraries': [library_output(row) for row in self.db.execute('SELECT * FROM libraries ORDER BY position,id')],
             'groups': [dict(row) for row in self.db.execute('SELECT * FROM groups ORDER BY position,id')],
@@ -405,10 +415,19 @@ class LibraryStore:
                 library = self.library(identifier)
                 identifier = library['id']
                 if action == 'library_delete':
+                    if not request.get('libraryId') and not request.get('id'):
+                        raise ValueError('请明确指定要删除的知识库。')
+                    kb_tasks.guard(self.db, identifier)
                     self.db.execute('DELETE FROM libraries WHERE id=?', (identifier,))
+                    # Preserve an explicit empty selection so removal cannot enable inheritance.
+                    for kind,owner,encoded in self.db.execute('SELECT type,owner,library_ids FROM scopes').fetchall():
+                        ids = json.loads(encoded)
+                        if identifier in ids:
+                            self.db.execute('UPDATE scopes SET library_ids=? WHERE type=? AND owner=?',
+                                            (json_text([key for key in ids if key!=identifier]),kind,owner))
                     if self.db.execute('SELECT 1 FROM libraries LIMIT 1').fetchone() is None:
                         self.db.execute('INSERT INTO libraries VALUES (?,?,?,?,?)', (
-                            DEFAULT_LIBRARY, '默认知识库', None, 0, json_text(self.new_settings())))
+                            uuid4().hex, '默认知识库', None, 0, json_text(self.new_settings())))
                     self.reorder('libraries', identifier)
                     self.garbage_collect()
                     return {'deleted': identifier}
@@ -419,6 +438,8 @@ class LibraryStore:
                 position = integer_input(request.get('position', library['position']), '知识库顺序', 0, 100_000)
                 values = request.get('settings', {})
                 settings = settings_with(values, self.new_settings() if request.get('reset') else library['settings'])
+                if settings != library['settings']:
+                    kb_tasks.guard(self.db, identifier)
                 old_provider = {k: v for k, v in library['settings']['embedding'].items() if k != 'apiKeyEnv'}
                 new_provider = {k: v for k, v in settings['embedding'].items() if k != 'apiKeyEnv'}
                 if (new_provider != old_provider and new_provider['kind'] in LOCAL_KINDS
@@ -428,6 +449,7 @@ class LibraryStore:
                     if not local_indexes.status(self.db, identifier, target, identity)['ready']:
                         raise ValueError('请先完成目标模型的索引准备，原模型仍然可用。')
                 elif (old_provider['kind'] != 'none' and new_provider != old_provider
+                        and not (old_provider['kind'] in LOCAL_KINDS and new_provider['kind'] == 'none')
                         and self.db.execute('''SELECT 1 FROM chunks c JOIN sources s ON c.source_id = s.id
                             WHERE s.library_id=? AND c.embedding IS NOT NULL LIMIT 1''', (identifier,)).fetchone()):
                     raise ValueError('已有向量的知识库需要恢复为新库才能更换嵌入模型。')
@@ -439,7 +461,8 @@ class LibraryStore:
 
     def list_sources(self, request):
         library_id = self.library(request.get('libraryId'))['id']
-        rows = self.db.execute('''SELECT s.*, (SELECT count(*) FROM chunks c WHERE c.source_id=s.id) chunk_count
+        rows = self.db.execute('''SELECT s.id,s.name,s.path,s.library_id,s.kind,s.original_path,s.digest,s.status,
+            s.error,s.updated,s.position,s.settings_key, (SELECT count(*) FROM chunks c WHERE c.source_id=s.id) chunk_count
             FROM sources s WHERE s.library_id=? ORDER BY s.position,s.id''', (library_id,))
         return {'sources': [source_output(row) for row in rows]}
 
@@ -474,6 +497,8 @@ class LibraryStore:
         source = self.source(request.get('sourceId'), request.get('libraryId'))
         if 'libraryIds' in request and source['library_id'] not in request['libraryIds']:
             raise ValueError('此资料不在已选择的知识库中。')
+        if request.get('version') is not None and request['version'] != source_ops.version(source):
+            raise ValueError('原件已更新，请重新打开。')
         if not source['digest']:
             raise ValueError('未保留此资料的原件。')
         data = self.db.execute('SELECT content FROM blobs WHERE digest=?', (source['digest'],)).fetchone()[0]
@@ -507,20 +532,27 @@ class LibraryStore:
         old = self.db.execute('SELECT model_key FROM chunks WHERE source_id=? LIMIT 1', (row['id'],)).fetchone()
         return bool(old and row['settings_key'] == self.index_settings_key(settings, old[0]))
 
-    def begin_source(self, library, attributes, content, conflict, settings_key):
+    def begin_source(self, library, attributes, content, conflict, settings_key, expected=None):
         name, path, kind, original_path = attributes
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
-            digest = self.keep_blob(content)
-            matches = self.db.execute('''SELECT * FROM sources WHERE library_id=? AND path=?
+            digest = hashlib.sha256(content).hexdigest()
+            matches = self.db.execute('''SELECT id,digest,status,name,path,kind,updated,settings_key FROM sources WHERE library_id=? AND path=?
                 ORDER BY position DESC,updated DESC,id''', (library['id'], path)).fetchall()
             for row in matches:
                 if (row['digest'] == digest and row['status'] == 'completed'
                         and self.same_split(row, library, settings_key)):
                     count = self.db.execute('SELECT count(*) FROM chunks WHERE source_id=?', (row['id'],)).fetchone()[0]
                     return {'path': path, 'chunks': count, 'unchanged': True, 'sourceId': row['id']}, None
+            if conflict == 'skip' and matches:
+                return {'path':path,'skipped':True,'sourceId':matches[0]['id']}, None
+            if conflict == 'replace':
+                if len(matches) > 1:
+                    raise ValueError('存在多份同路径资料，已停止替换。请先核对版本或选择同时保留。')
+                source_ops.require_expected(matches, expected)
             if any(row['status'] in ('reading', 'embedding') for row in matches):
                 raise ValueError('此资料正在处理中。')
+            self.keep_blob(content)
             identifier, job = uuid4().hex, uuid4().hex
             position = self.db.execute('SELECT coalesce(max(position),-1)+1 FROM sources WHERE library_id=?',
                                        (library['id'],)).fetchone()[0]
@@ -530,7 +562,8 @@ class LibraryStore:
                 identifier, library['id'], name, path, kind, original_path, digest, 'reading', job,
                 os.getpid(), time.time(), position,
             ))
-        replaced = [row['id'] for row in matches] if conflict == 'replace' else []
+            replaced = matches if conflict == 'replace' else []
+            kb_tasks.track(self, identifier, replaced)
         return None, (identifier, job, replaced)
 
     def notify_job(self, source_id, token, status):
@@ -567,9 +600,11 @@ class LibraryStore:
                 raise ValueError('解析后的正文超过 200 万字符。')
             self.notify_job(source_id, job, 'embedding')
             scan = picture_index.picture_batch(self.db, self.model, identity, content, ext,
-                heartbeat=lambda: self.notify_job(source_id, job, 'embedding')) if visual else None
+                heartbeat=lambda: self.notify_job(source_id, job, 'embedding'),
+                source_id=source_id, deadline=time.monotonic()+90) if visual else None
             has_text = any(text.strip() for _, text in pages)
-            chunks = [] if not has_text and (standalone or (scan and scan[1])) else chunk_pages(pages, settings, self.model)
+            # Keep visual-only originals available even under a text-only model.
+            chunks = [] if not has_text and ext in picture_index.PICTURE_FILES else chunk_pages(pages, settings, self.model)
             old_vectors = {}
             if identity and chunks:
                 # Only read reusable vectors for texts in this upload, not the entire vector index.
@@ -595,8 +630,8 @@ class LibraryStore:
                 raise ValueError('嵌入模型维度不一致，请更换索引。')
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
-                if self.library(library['id'])['settings']['embedding'] != settings['embedding']:
-                    raise ValueError('入库期间嵌入模型已变更，请重试。')
+                if self.library(library['id'])['settings'] != settings:
+                    raise ValueError('入库期间设置已变更，请重试。')
                 changed = self.db.execute('''UPDATE sources SET status='completed',error=NULL,job_token=NULL,job_pid=NULL,
                     updated=?,preview=?,settings_key=? WHERE id=? AND job_token=?''',
                     (time.time(), '\n\n'.join(text for _, text in pages), settings_key, source_id, job)).rowcount
@@ -615,31 +650,52 @@ class LibraryStore:
                     (source_id, number, page, text, identity, old_vectors[text])
                     for number, (page, text) in enumerate(chunks, start=1)
                 ])
+                if visual and scan is None:
+                    self.db.execute('DELETE FROM image_scans WHERE source_id=?', (source_id,))
+                    self.db.execute("UPDATE sources SET error=? WHERE id=?",
+                                    ('图片已分批缓存，请在设置中继续准备 WeMM 索引。', source_id))
                 if scan is not None:
                     picture_index.write_scan(self.db, source_id, identity, scan)
-                self.db.executemany('DELETE FROM sources WHERE id=? AND library_id=? AND job_token IS NULL',
-                                    ((item, library['id']) for item in replaced))
                 if replaced:
-                    self.garbage_collect()
+                    targets = [{'id':row['id'],'version':source_ops.version(row)} for row in replaced]
+                    # Another window can restore a same-path item while this file is being parsed.
+                    current = self.db.execute("""SELECT id,name,path,updated,digest,settings_key FROM sources
+                        WHERE library_id=? AND path=? AND id!=?""",(library['id'],source['path'],source_id)).fetchall()
+                    source_ops.require_expected(current,targets)
+                    source_ops.selection(self, library['id'], targets)
+                    source_ops.recycle(self.db, library['id'], [row['id'] for row in replaced], 'replaced')
+                kb_tasks.committed(self, source_id, 'updated' if replaced else 'added')
         except Exception as error:
             with self.db:
-                self.db.execute('''UPDATE sources SET status='failed',error=?,job_token=NULL,job_pid=NULL,updated=?
-                    WHERE id=? AND job_token=?''', (str(error), time.time(), source_id, job))
+                failed = self.db.execute('''UPDATE sources SET status=CASE WHEN settings_key IS NULL THEN 'failed' ELSE 'completed' END,
+                    error=CASE WHEN settings_key IS NULL THEN ? ELSE '更新失败，已保留原索引。' || ? END,
+                    job_token=NULL,job_pid=NULL,updated=?
+                    WHERE id=? AND job_token=?''', (str(error), str(error), time.time(), source_id, job))
+                if failed.rowcount:
+                    kb_tasks.remember_failure(self.db,source_id)
             raise
         return {'path': source['path'], 'sourceId': source_id, 'chunks': len(chunks), 'unchanged': False,
-                'source': source_output(self.source(source_id))}
+                'replaced': len(replaced), 'source': source_output(self.source(source_id))}
 
     def add_source(self, request):
         library = self.library(request.get('libraryId'))
         action = request['action']
         conflict = request.get('conflict', 'keep')
-        if conflict not in ('keep', 'replace'):
-            raise ValueError('同名资料处理必须为保留全部或替换。')
+        if conflict not in ('keep', 'replace', 'skip'):
+            raise ValueError('同名资料处理必须为跳过、保留全部或替换。')
         if action == 'import':
-            file, content = self.read_file(request.get('path'))
+            if request.get('staged') and getattr(self,'current_task',None):
+                file = kb_tasks.staged_file(self, self.current_task[0],request['digest'])
+                content = self.read_bytes(file)
+            else:
+                file, content = self.read_file(request.get('path'))
+            if request.get('digest') and hashlib.sha256(content).hexdigest() != request['digest']:
+                raise ValueError('暂存文件校验失败，请重新选择文件。')
             original_path = file.relative_to(self.workspace).as_posix()
             display = request.get('relativePath') or request.get('name') or original_path
             path = self.source_path(display)
+            if request.get('staged'):
+                original_path = None
             name, kind = PurePosixPath(path).name, 'file'
         elif action == 'note_import':
             name, kind, original_path = text_input(request.get('name'), '笔记名称', 128), 'note', None
@@ -655,7 +711,8 @@ class LibraryStore:
         settings = library['settings']
         identity = embedding_identity(self.db, self.model, settings['embedding'])
         settings_key = self.index_settings_key(settings, identity)
-        existing, job = self.begin_source(library, (name, path, kind, original_path), content, conflict, settings_key)
+        existing, job = self.begin_source(library, (name, path, kind, original_path), content, conflict, settings_key,
+                                          request.get('expected'))
         if existing:
             return existing
         identifier, token, replaced = job
@@ -686,48 +743,72 @@ class LibraryStore:
         return {'results': outcomes}
 
     def selected_sources(self, request, library_id):
-        identifiers = request.get('sourceIds') or ([request['sourceId']] if request.get('sourceId') else None)
+        identifiers = request.get('sourceIds', [request['sourceId']] if request.get('sourceId') else None)
         if identifiers is None:
-            if request.get('action') in ('source_delete', 'source_cancel'):
+            if request.get('action') != 'source_reindex' or request.get('all') is not True:
                 raise ValueError('请先选择要处理的资料。')
             identifiers = [row[0] for row in self.db.execute(
                 'SELECT id FROM sources WHERE library_id=? ORDER BY position,id', (library_id,))]
-        if not isinstance(identifiers, list) or len(identifiers) > 5000:
+        if not isinstance(identifiers, list) or not identifiers or len(identifiers) > 5000:
             raise ValueError('资料选择无效。')
         return [self.source(key, library_id) for key in dict.fromkeys(identifiers)]
 
-    def reindex_source(self, library, source, identity, settings_key):
+    def reindex_source(self, library, source, identity, settings_key, replaced=()):
         job = uuid4().hex
         with self.db:
-            self.db.execute('''UPDATE sources SET status='reading',error=NULL,job_token=?,job_pid=?,updated=?
-                WHERE id=? AND library_id=?''', (job, os.getpid(), time.time(), source['id'], library['id']))
+            changed = self.db.execute('''UPDATE sources SET status='reading',error=NULL,job_token=?,job_pid=?,updated=?
+                WHERE id=? AND library_id=? AND updated=? AND job_token IS NULL''',
+                (job, os.getpid(), time.time(), source['id'], library['id'], source['updated'])).rowcount
+            if not changed:
+                raise ValueError('资料正在处理或已变更，请刷新后重试。')
+            kb_tasks.track(self, source['id'])
         row = self.db.execute('SELECT content FROM blobs WHERE digest=?', (source['digest'],)).fetchone()
         content = row[0] if row else None
-        return self.process_source(library, source['id'], job, content, identity, settings_key)
+        return self.process_source(library, source['id'], job, content, identity, settings_key, replaced)
 
     def source_change(self, request):
         library = self.library(request.get('libraryId'))
         sources = self.selected_sources(request, library['id'])
         action = request['action']
+        if action in ('source_retry','source_reindex') and any(kb_tasks.pending_replace(self.db,row) for row in sources):
+            raise ValueError('包含失败的替换任务，请从任务记录中确认后重试。')
         if action == 'source_delete':
             with self.db:
-                self.db.executemany('DELETE FROM sources WHERE id=? AND library_id=?',
-                                    [(row['id'], library['id']) for row in sources])
-                self.garbage_collect()
+                self.db.execute('BEGIN IMMEDIATE')
+                source_ops.selection(self, library['id'], [{'id':row['id'],'version':source_ops.version(row)} for row in sources])
+                source_ops.recycle(self.db, library['id'], [row['id'] for row in sources], 'removed')
             return {'deleted': [row['id'] for row in sources]}
         if action == 'source_cancel':
             with self.db:
-                self.db.executemany('''UPDATE sources SET status='canceled',job_token=NULL,job_pid=NULL,updated=?
+                self.db.executemany('''UPDATE sources SET status=CASE WHEN settings_key IS NULL THEN 'canceled' ELSE 'completed' END,
+                    error=CASE WHEN settings_key IS NOT NULL THEN '更新已取消，已保留原索引。' END,job_token=NULL,job_pid=NULL,updated=?
                     WHERE id=? AND library_id=? AND status IN ('reading','embedding')''',
                     [(time.time(), row['id'], library['id']) for row in sources])
+                for row in sources:
+                    if row['status'] in ('reading','embedding'):
+                        kb_tasks.remember_failure(self.db,row['id'])
             return {'sources': [source_output(self.source(row['id'])) for row in sources]}
         if action == 'source_rename':
             if len(sources) != 1:
                 raise ValueError('重命名时请选择一份资料。')
             name = text_input(request.get('name'), '资料名称', 200)
+            row = sources[0]
+            path = row['path']
+            if row['kind'] != 'url':
+                if name in ('.','..') or any(ch in name for ch in '/\\:*?"<>|') or any(ord(c)<32 for c in name):
+                    raise ValueError('资料名称不能包含路径或特殊字符。')
+                old = PurePosixPath(path)
+                if row['kind'] == 'file' and old.suffix.lower() != PurePosixPath(name).suffix.lower():
+                    raise ValueError('请保留原文件扩展名。')
+                path = old.with_name(name).as_posix()
             with self.db:
-                self.db.execute('UPDATE sources SET name=?,updated=? WHERE id=?',
-                                (name, time.time(), sources[0]['id']))
+                self.db.execute('BEGIN IMMEDIATE')
+                source_ops.selection(self, library['id'], [{'id':row['id'],'version':request.get('version',source_ops.version(row))}])
+                if path != row['path'] and self.db.execute('SELECT 1 FROM sources WHERE library_id=? AND path=?',
+                        (library['id'],path)).fetchone():
+                    raise ValueError('同一目录下已有该名称。')
+                self.db.execute('UPDATE sources SET name=?,path=?,updated=? WHERE id=?',
+                                (name, path, time.time(), row['id']))
             return {'source': source_output(self.source(sources[0]['id']))}
         identity = embedding_identity(self.db, self.model, library['settings']['embedding'])
         settings_key = self.index_settings_key(library['settings'], identity)
@@ -741,14 +822,28 @@ class LibraryStore:
 
     def model_index(self, request):
         library = self.library(request.get('libraryId'))
-        return local_indexes.prepare(self, library, request.get('kind'), build=request['action'] == 'model_prepare')
+        kind = request.get('kind')
+        background = False
+        try:
+            job = json.loads(self.path.with_suffix('.prepare.json').read_text('utf8'))
+            background = (kind == 'wemm' and job['library'] == library['id']
+                          and job['stage'] in ('images','text','ocr') and process_exists(int(job['pid'])))
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        build = request['action'] == 'model_prepare'
+        if build and background:
+            raise ValueError('WeMM 已在后台准备，已完成的图片可以直接搜图。')
+        info = local_indexes.prepare(self, library, kind, build=build)
+        if background:
+            info['background'] = job['stage']
+        return info
 
     def picture_preview(self, request):
         lib = text_input(request.get('libraryId'), '知识库', 128)
         source = text_input(request.get('sourceId'), '资料', 128)
         ordinal = integer_input(request.get('picture'), '原图序号', 1, picture_index.MAX_IMAGES)
         return picture_index.preview(self.db, lib, source, ordinal, request.get('detail') is True,
-                                     request.get('original') is True)
+                                     request.get('original') is True, request.get('pictureVersion'))
 
     def test_library(self, library, request):
         # Owner-only Recall tab override. Chat, tool invocations and stored settings never inherit it.
@@ -758,7 +853,8 @@ class LibraryStore:
         if not isinstance(target, str) or target not in LOCAL_KINDS:
             raise ValueError('测试模型仅限本地选项。')
         info = local_indexes.prepare(self, library, target)
-        if not info['ready']:
+        partial = request.get('action') == 'picture_recall' and target == 'wemm' and info['pictures'] > 0
+        if not info['ready'] and not partial:
             raise ValueError('请先在设置中为此模型准备索引。')
         settings = {**library['settings'], 'embedding': {'kind': target}}
         return {**library, 'settings': settings}
@@ -783,7 +879,7 @@ class LibraryStore:
             vector, = encode_texts(self.model, provider, [query], query=True)
         label = query if payload is None and request.get('matchText', True) is not False else None
         hits = picture_index.image_hits(self.db, library, identity, vector, limit, with_locations=True, query=label)
-        return {'results': hits, 'mode': 'similar' if payload else 'pictures'}
+        return {'results': source_ops.add_versions(self.db,hits), 'mode': 'similar' if payload else 'pictures'}
 
     def recall(self, request):
         query = text_input(request.get('query'), '查询', 2000)
@@ -811,7 +907,7 @@ class LibraryStore:
                     self.db.execute('''DELETE FROM history WHERE library_id=? AND query NOT IN
                         (SELECT query FROM history WHERE library_id=? ORDER BY visited DESC,query LIMIT 5)''',
                         (library['id'], library['id']))
-        result = {'query': query, 'results': [row for _, row in combined[:top_k]]}
+        result = {'query': query, 'results': source_ops.add_versions(self.db, [row for _, row in combined[:top_k]])}
         # An exact diagram label should be discoverable even in the panel's default
         # text mode. Keep matches separate, without reducing the text budget.
         if len(libraries) == 1 and libraries[0]['settings']['embedding']['kind'] == 'wemm' and label_for(query):
@@ -824,6 +920,7 @@ class LibraryStore:
             result['pictures'] = picture_index.image_hits(
                 self.db, library, identity, vector, min(6, top_k), with_locations=True,
                 query=query, matched_only=True)
+            source_ops.add_versions(self.db,result['pictures'])
         if issues:
             result['warnings'] = issues
         return result
@@ -844,15 +941,28 @@ class LibraryStore:
         kind, owner = request.get('type'), text_input(request.get('id'), '范围标识', 512)
         if kind not in ('agent', 'session'):
             raise ValueError('范围类型无效。')
+        # Delivery policy is separate from the library ACL. Only an Agent binding
+        # can change it. Omitting autoRecall preserves an existing opt-out.
+        policy_key = 'manual-recall:' + owner
         if request['action'] == 'scope_set':
+            if 'autoRecall' in request and (kind != 'agent' or not isinstance(request['autoRecall'], bool)):
+                raise ValueError('自动召回仅适用于 Agent，请传入布尔值。')
             values = library_ids_input(request.get('libraryIds'))
             library_ids = [self.library(key)['id'] for key in values]
             with self.db:
                 self.db.execute('INSERT OR REPLACE INTO scopes VALUES (?,?,?)', (kind, owner, json_text(library_ids)))
+                if 'autoRecall' in request:
+                    if request['autoRecall']:
+                        self.db.execute('DELETE FROM metadata WHERE key=?', (policy_key,))
+                    else:
+                        self.db.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)', (policy_key, '1'))
         row = self.db.execute('SELECT library_ids FROM scopes WHERE type=? AND owner=?', (kind, owner)).fetchone()
         visible = {row[0] for row in self.db.execute('SELECT id FROM libraries')}
         ids = [key for key in json.loads(row[0]) if key in visible] if row else []
-        return {'type': kind, 'id': owner, 'libraryIds': ids, 'bound': row is not None, 'exists': row is not None}
+        result = {'type': kind, 'id': owner, 'libraryIds': ids, 'bound': row is not None, 'exists': row is not None}
+        if kind == 'agent':
+            result['autoRecall'] = self.db.execute('SELECT 1 FROM metadata WHERE key=?', (policy_key,)).fetchone() is None
+        return result
 
     def chat_scope(self, request):
         """Read or replace a selection atomically. An explicit [] suppresses inheritance."""
@@ -865,10 +975,12 @@ class LibraryStore:
             self.db.execute('BEGIN IMMEDIATE' if inherit or 'libraryIds' in request else 'BEGIN')
             allowed = {row[0] for row in self.db.execute('SELECT id FROM libraries')}
             inherited = None
+            auto_recall = True
             for owner in agents:
                 if owner is None:
                     continue
                 grant = self.scope({'action': 'scope_get', 'type': 'agent', 'id': owner})
+                auto_recall = auto_recall and grant['autoRecall']
                 if grant['bound']:
                     allowed.intersection_update(grant['libraryIds'])
                     if inherited is None:
@@ -885,7 +997,7 @@ class LibraryStore:
             selected = self.scope({'action': 'scope_get', 'type': 'session', 'id': session})
             ids = selected['libraryIds'] if selected['bound'] else inherited or []
             result = {'libraryIds': [key for key in ids if key in allowed],
-                      'bound': selected['bound'], 'restricted': inherited is not None}
+                      'bound': selected['bound'], 'restricted': inherited is not None, 'autoRecall': auto_recall}
             if request.get('catalog'):
                 counts = dict(self.db.execute(
                     "SELECT library_id,count(*) FROM sources WHERE status='completed' GROUP BY library_id"))
@@ -906,20 +1018,28 @@ class LibraryStore:
             # Never pass write fields to the scope lookup, even if the caller supplied them.
             scope = self.chat_scope({key: request.get(key) for key in ('sessionId', 'agentId', 'presetId')})
             ids = [key for key in scope['libraryIds'] if ids is None or key in ids]
+            # Recheck after queueing. Older desktop hosts send both history and
+            # pins for implicit recall and neither for explicit tool calls.
+            automatic = request.get('automatic', 'history' in request and 'pins' in request)
+            if automatic and not scope['autoRecall']:
+                return {'libraryIds': ids, 'results': [], 'autoRecall': False}
         libraries = [self.library(key) for key in ids or []]
         default_top_k = min(50, max(len(libraries), max((item['settings']['topK'] for item in libraries), default=10)))
         top_k = integer_input(request.get('topK', default_top_k), 'Top K', 1, 50)
         pictures = request.get('pictures')
         if pictures is not None and not isinstance(pictures, bool):
             raise ValueError('图片检索开关无效。')
-        return {**retrieve(self.db, libraries, self.model, query, history, top_k, pins=request.get('pins', []),
-                           pictures=pictures),
-                'libraryIds': ids or []}
+        result = retrieve(self.db, libraries, self.model, query, history, top_k, pins=request.get('pins', []),
+                          pictures=pictures)
+        source_ops.add_versions(self.db, result['results'])
+        return {**result, 'libraryIds': ids or []}
 
     def chat_read(self, request):
         from chat_reader import read_source
 
-        return read_source(self, request)
+        result = read_source(self, request)
+        source_ops.add_versions(self.db, result['results'])
+        return result
 
     def library_restore(self, request):
         library = self.library(request.get('libraryId'))
@@ -942,7 +1062,7 @@ class LibraryStore:
                 self.copy_source(row, source_ids[row['id']], identifier, self.db, should_rebuild)
         outcomes = []
         if should_rebuild and source_ids:
-            outcomes = self.source_change({'action': 'source_reindex', 'libraryId': identifier})['results']
+            outcomes = self.source_change({'action': 'source_reindex', 'libraryId': identifier, 'all':True})['results'] if rows else []
         return {'library': self.library(identifier), 'results': outcomes, 'sourceCount': len(source_ids)}
 
     def copy_source(self, row, identifier, library_id, origin_db, rebuild=False):
@@ -979,7 +1099,14 @@ class LibraryStore:
                     if 'picture_text' in tables:
                         labels = origin_db.execute("""SELECT ordinal,caption,revision,lines,search_text
                             FROM picture_text WHERE source_id=?""", (row['id'],)).fetchall()
-                    picture_index.write_scan(self.db, identifier, scan[0], (scan[1], pictures, labels))
+                    rasters = []
+                    if 'picture_rasters' in tables:
+                        rasters = origin_db.execute('SELECT ordinal,content FROM picture_rasters WHERE source_id=?',
+                                                    (row['id'],)).fetchall()
+                    rev = (origin_db.execute('SELECT revision FROM scan_versions WHERE source_id=?',
+                                             (row['id'],)).fetchone() if 'scan_versions' in tables else None)
+                    picture_index.write_scan(self.db, identifier, scan[0], (scan[1], pictures, labels, rasters),
+                                             revision=rev[0] if rev else 0)
 
     def backup_export(self, request):
         now = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')
@@ -1037,6 +1164,15 @@ class LibraryStore:
         new_groups, new_libraries = {}, {}
         selected = {row[0]: row[1] for row in self.db.execute('SELECT name, id FROM libraries')}
         restored_sources = 0
+        restored_trash = 0
+        def restore_blob(digest):
+            if digest is None:
+                return
+            blob = backup.execute('SELECT content FROM blobs WHERE digest=?',(digest,)).fetchone()
+            if (not blob or not isinstance(blob[0],bytes) or len(blob[0])>MAX_FILE_BYTES
+                    or hashlib.sha256(blob[0]).hexdigest()!=digest):
+                raise ValueError('备份资料原件缺失或校验失败。')
+            self.keep_blob(blob[0])
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             for group in backup.execute('SELECT id,name FROM groups ORDER BY position,id'):
@@ -1065,14 +1201,23 @@ class LibraryStore:
                 mapped = new_libraries.get(row['library_id'])
                 if mapped is None:
                     raise ValueError('备份包含缺少知识库的资料。')
-                if row['digest'] is not None:
-                    blob = backup.execute('SELECT content FROM blobs WHERE digest=?', (row['digest'],)).fetchone()
-                    if (not blob or len(blob[0]) > MAX_FILE_BYTES or
-                            hashlib.sha256(blob[0]).hexdigest() != row['digest']):
-                        raise ValueError('备份资料原件缺失或校验失败。')
-                    self.keep_blob(blob[0])
+                restore_blob(row['digest'])
                 self.copy_source(row, uuid4().hex, mapped, backup)
                 restored_sources += 1
+            if backup.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recycled'").fetchone():
+                for row in backup.execute('SELECT * FROM recycled'):
+                    mapped = new_libraries.get(row['library_id'])
+                    if mapped is None or row['reason'] not in ('replaced','removed'):
+                        raise ValueError('备份回收站归属或记录无效。')
+                    restore_blob(row['digest'])
+                    text = row['fallback']
+                    if row['digest'] is None and (not isinstance(text,str) or len(text)>MAX_TEXT_CHARS):
+                        raise ValueError('备份回收站缺少正文或正文过长。')
+                    self.db.execute('''INSERT INTO recycled(id,library_id,name,path,kind,original_path,
+                        digest,fallback,removed,reason) VALUES(?,?,?,?,?,?,?,?,?,?)''',(uuid4().hex,mapped,
+                        row['name'],row['path'],row['kind'],row['original_path'],row['digest'],
+                        text if row['digest'] is None else None,row['removed'],row['reason']))
+                    restored_trash += 1
             for row in backup.execute('SELECT library_id,query,visited FROM history'):
                 if row[0] in new_libraries:
                     self.db.execute('INSERT INTO history VALUES (?,?,?)',
@@ -1083,7 +1228,7 @@ class LibraryStore:
                     self.db.execute('INSERT OR IGNORE INTO scopes VALUES (?,?,?)',
                                     (row['type'], row['owner'], json_text(ids)))
         return {'libraries': [self.library(key) for key in new_libraries.values()],
-                'restoredCount': len(new_libraries), 'sourceCount': restored_sources}
+                'restoredCount': len(new_libraries), 'sourceCount': restored_sources, 'recycledCount': restored_trash}
 
     def provider_probe(self, request):
         kind = request.get('type')
@@ -1097,7 +1242,7 @@ class LibraryStore:
             result = {'available': True, 'kind': provider['kind'], 'dimensions': int(vector.size)}
             if self.model.backend:
                 result['device'] = 'Vulkan' if self.model.backend.gpu else 'CPU'
-            elif provider['kind'] == 'local':
+            elif provider['kind'] in ('local', 'gemma2'):
                 result['device'] = 'CPU'
             return result
         if kind == 'rerank':
@@ -1113,6 +1258,14 @@ class LibraryStore:
 
     def dispatch(self, request):
         action = request.get('action')
+        if action in ('source_view', 'source_image'):
+            import kb_reader
+            return (kb_reader.view if action=='source_view' else kb_reader.image)(self,request)
+        if action in ('source_browse','source_preflight','source_trash'):
+            return {'source_browse':source_ops.browse, 'source_preflight':source_ops.preflight,
+                    'source_trash':source_ops.trash}[action](self, request)
+        if action in ('task_create','task_list','task_control','task_run','task_error','task_discard'):
+            return kb_tasks.dispatch(self, request)
         handlers = {
             'catalog': self.catalog, 'sources': self.list_sources,
             'model_status': self.model_index, 'model_prepare': self.model_index,

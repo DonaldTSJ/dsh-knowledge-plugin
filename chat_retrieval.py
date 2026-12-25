@@ -158,29 +158,55 @@ def excerpt(hit, needles, size):
         lower = text.lower()
         first = next((lower.index(term) for term in needles if term in lower), 0)
         start = min(len(text) - size, max(0, first - size // 3))
-    return {**hit, 'text': text[start:start + size], 'textOffset': start, 'truncated': True}
+    result = {**hit, 'text': text[start:start + size], 'textOffset': hit.get('textOffset',0)+start, 'truncated': True}
+    if hit.get('offset') is not None:
+        result.update(offset=hit['offset']+start,endOffset=hit['offset']+start+size)
+    return result
 
 
 def referenced_chunks(connection, libraries, pins):
-    """Resolve explicit references locally. A removed or modified passage cannot be replayed."""
+    """Replay only an exact, authorized passage or image placement from the audit log."""
+    from kb_reader import resolve_hit
     allowed = {item['id']: item for item in libraries}
     for pin in pins[:4]:
         library = allowed.get(pin.get('libraryId'))
-        if not library or not pin.get('chunk') or not pin.get('text'):
+        if not library or not pin.get('text') or not pin.get('ref'):
             continue
-        row = connection.execute("""
-            SELECT s.path,c.page,c.text FROM sources s JOIN chunks c ON c.source_id=s.id
-            WHERE s.library_id=? AND s.id=? AND c.number=? AND s.status='completed'
-        """, (library['id'], pin['sourceId'], pin['chunk'])).fetchone()
-        if not row or pin['text'] not in redact_callbacks(row[2]):
+        row = connection.execute("""SELECT id,library_id,name,path,status,preview,updated,digest,settings_key
+            FROM sources WHERE library_id=? AND id=? AND status='completed'""",
+            (library['id'],pin.get('sourceId'))).fetchone()
+        match = resolve_hit(connection,row,pin) if row else None
+        if not match or match.get('stale'):
             continue
-        hit = {'libraryId': library['id'], 'libraryName': _display(library['name'], '知识库'),
-               'path': _display(row[0], '知识库资料', relative=True), 'sourceId': pin['sourceId'],
-               'chunk': pin['chunk'], 'previousRef': pin['ref'], 'text': row[2],
-               'scoreType': 'reference', 'score': 1.0}
-        if row[1] is not None:
-            hit['page'] = row[1]
+        hit = {'libraryId':library['id'],'libraryName':_display(library['name'],'知识库'),
+               'path':_display(row['path'],'知识库资料',relative=True),'sourceId':row['id'],
+               'previousRef':pin['ref'],'scoreType':'reference','score':1.0}
+        if pin.get('picture'):
+            hit.update({key:pin[key] for key in ('picture','pictureVersion','location','pictureBox') if key in pin})
+            hit['text'] = pin['text']
+        elif pin.get('offset') is not None:
+            offset = pin['offset']
+            end = offset+len(pin['text'])
+            hit.update(offset=offset,endOffset=end,text=redact_callbacks(row['preview'])[offset:end])
+        else:
+            chunk = connection.execute('SELECT text,page FROM chunks WHERE source_id=? AND number=?',
+                                       (row['id'],pin['chunk'])).fetchone()
+            if not chunk:
+                continue
+            start = match['textOffset']
+            text = redact_callbacks(chunk[0])[start:start+match['length']]
+            if text != pin['text']:
+                continue
+            hit.update(text=text,chunk=pin['chunk'])
+            if len(text)!=len(chunk[0]) or 'textOffset' in pin:
+                hit.update(textOffset=start,truncated=True)
+            if chunk[1] is not None:
+                hit['page'] = chunk[1]
+        for key in ('chunk','line','page'):
+            if key in pin:
+                hit[key] = pin[key]
         yield hit
+
 
 
 _PICTURE_INTENT = re.compile(
@@ -267,8 +293,12 @@ def retrieve(connection, libraries, model, query, history, top_k, *,
         normalized = ' '.join(hit['text'].split())
         if not normalized or normalized in seen:
             continue
+        # A copied citation names the exact saved passage. If it cannot fit,
+        # leave it out so the caller reports a missing pin instead of moving it.
+        if 'previousRef' in hit and len(hit['text']) > budget:
+            continue
         seen.add(normalized)
-        size = min(budget, window, 1200 if 'adjacentTo' in hit else MAX_EXCERPT)
+        size = budget if 'previousRef' in hit else min(budget, window, 1200 if 'adjacentTo' in hit else MAX_EXCERPT)
         result = excerpt({**hit, 'text': redact_callbacks(hit['text'])}, needles, size)
         results.append(result)
         counts[key] += 1

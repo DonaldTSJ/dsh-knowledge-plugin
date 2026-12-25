@@ -7,7 +7,7 @@ _BOT_CALLBACK = re.compile(
 
 
 def redact_callbacks(text):
-    # Keep absolute character offsets stable for paginated kb_read and nearby citations.
+    # Keep absolute character offsets stable for paginated local_kb_read and nearby citations.
     def hide(match):
         note = '[已隐藏机器人回调地址]'
         return note.ljust(len(match[0]), '·')
